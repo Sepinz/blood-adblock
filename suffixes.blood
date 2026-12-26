@@ -1,0 +1,95 @@
+/// Public suffixes: the endings, such as `com` and `co.uk`, that sites are registered under.
+namespace adblock
+
+/// Endings of two parts that many sites use. The full list is at https://publicsuffix.org/list/.
+const COMMON: str = "co.uk org.uk ac.uk gov.uk me.uk ltd.uk plc.uk net.uk com.au net.au org.au edu.au gov.au co.nz org.nz net.nz ac.nz govt.nz co.jp ne.jp or.jp ac.jp go.jp co.kr or.kr go.kr com.br net.br org.br gov.br com.cn net.cn org.cn gov.cn edu.cn com.tw org.tw com.hk org.hk com.sg edu.sg com.my co.in net.in org.in gov.in ac.in co.id or.id go.id ac.id co.th or.th in.th com.vn com.ph com.pk com.bd com.tr org.tr gov.tr co.il org.il ac.il com.sa com.eg com.ng co.ke co.za org.za com.mx org.mx gob.mx com.ar gob.ar com.co com.pe com.ve com.ec com.uy com.ua kiev.ua com.pl net.pl org.pl com.ru com.gr com.cy com.mt com.pt com.es co.at or.at co.hu com.ro com.hr co.rs"
+
+@derive(Eq, Copy)
+priv enum Ending { Plain, Wildcard, Both, Exception }
+
+pub struct Suffixes { priv endings: Map<str, Ending> }
+
+/// Reads the Public Suffix List's own format. An ending it doesn't have counts as one part.
+pub fn Suffixes.parse(text: str) -> Suffixes {
+    let endings = Map.new<str, Ending>()
+    let bytes: [u8] = text
+    let at = text_start(text)
+    while at < bytes.len() {
+        let from = at
+        let to = std.bytes.next_line(bytes, mut at)
+        let line = std.text.trim(text[from..to])
+        if line.is_empty() || line.starts_with("//") { continue }
+        if line.starts_with("!") {
+            endings.insert(ascii_host(line[1..].clone()), .Exception)
+        } else if line.starts_with("*.") {
+            add_ending(mut endings, ascii_host(line[2..].clone()), .Wildcard)
+        } else {
+            add_ending(mut endings, ascii_host(line), .Plain)
+        }
+    }
+    Suffixes { endings }
+}
+
+/// Where a file's text starts: after the byte order mark that some programs put first.
+priv fn text_start(text: str) -> u64 { if text.starts_with("\u{feff}") { 3 } else { 0 } }
+
+priv fn add_ending(mut endings: Map<str, Ending>, move name: str, ending: Ending) {
+    let old = endings.lookup(name) ?? ending
+    endings.insert(name, if old == ending { ending } else { .Both })
+}
+
+/// The endings that most sites use, for when there's no full list at hand.
+pub fn Suffixes.common() -> Suffixes {
+    let endings = Map.new<str, Ending>()
+    for name in COMMON.split(" ") { endings.insert(name.clone(), .Plain) }
+    Suffixes { endings }
+}
+
+/// The part of `host` its owner registered: `example.co.uk` for `www.example.co.uk`. It's all of `host`
+/// if that is a number or itself an ending.
+pub fn Suffixes.site(s: Suffixes, host: str) -> str { host[site_start(s, host)..].clone() }
+
+/// Where the site starts in `host`.
+priv fn site_start(s: Suffixes, host: str) -> u64 {
+    let suffix = suffix_start(s, host)
+    if suffix == 0 { return 0 }
+    let at = suffix - 1
+    while at > 0 && host.byte(at - 1) != '.' { at -= 1 }
+    at
+}
+
+/// Where the public suffix starts in `host`, or 0 if all of it is one.
+priv fn suffix_start(s: Suffixes, host: str) -> u64 {
+    if is_number(host) { return 0 }
+    let at: u64 = 0
+    loop {
+        let next = next_label(host, at)
+        match s.endings.get_view_str(host[at..]) {
+            .Some(ending) => {
+                if ending == .Exception { return next ?? 0 }
+                if ending == .Plain || ending == .Both { return at }
+            }
+            .None => {}
+        }
+        let .Some(rest) = next else { return at }
+        if s.endings.get_view_str(host[rest..]) is .Some(ending) && (ending == .Wildcard || ending == .Both) { return at }
+        at = rest
+    }
+}
+
+/// Where the label after the one at `at` starts.
+priv fn next_label(host: str, at: u64) -> Option<u64> {
+    for i in at..host.len() {
+        if host.byte(i) == '.' { return if i + 1 < host.len() { .Some(i + 1) } else { .None } }
+    }
+    .None
+}
+
+/// Whether `host` is an address in numbers instead of a name.
+priv fn is_number(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    for i in 0..host.len() {
+        if !std.text.is_ascii_digit(host.byte(i)) && host.byte(i) != '.' { return false }
+    }
+    true
+}

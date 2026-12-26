@@ -1,0 +1,74 @@
+/// Runs `blockcheck` against an in-memory file system and captured output.
+namespace blockcheck
+
+const LIST: str = "||ads.example^\n@@||ads.example/ok.js\nnews.example##.ad\n||x.example^$$shiny\n/first.js$$~third-party\n"
+
+test "says what is blocked, by which rule" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("list.txt", LIST)?
+        assert run(["-l", "list.txt", "https://ads.example/a.js", "https://ads.example/ok.js", "https://fine.example/"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("BLOCKED  https://ads.example/a.js\n         by ||ads.example^\n")
+        assert out.contains("allowed  https://ads.example/ok.js\n         ||ads.example^ would block it, but @@||ads.example/ok.js makes")
+        assert out.contains("allowed  https://fine.example/\n")
+        assert std.sys.Stdio.Capture.stderr_text()? == "list.txt: 3 rules, 1 about hiding parts of pages (not used), 1 left out\n"
+    }
+}
+
+test "takes the page and the kind" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("list.txt", "/first.js$$~third-party\n/pic$$image\n")?
+        assert run(["--list=list.txt", "https://a.example/first.js", "https://a.example/pic"]) == 0
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("BLOCKED")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--list=list.txt", "--page", "https://a.example/", "--kind", "image", "https://a.example/first.js", "https://a.example/pic"]) == 0
+        assert std.text.count(std.sys.Stdio.Capture.stdout_text()?, "BLOCKED") == 2
+    }
+}
+
+test "shows what was left out" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("list.txt", LIST)?
+        assert run(["-l", "list.txt", "--skipped"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "list.txt:4: the option 'shiny' isn't supported: ||x.example^$$shiny\n"
+    }
+}
+
+test "checks a file of requests" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("list.txt", LIST)?
+        std.sys.write_text("asks.txt", "script\thttps://a.example/\thttps://ads.example/a.js\nscript\t\thttps://ads.example/ok.js\n\nimage\t\thttps://b.example/\n")?
+        assert run(["-l", "list.txt", "--requests", "asks.txt"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "blocked\t||ads.example^\nexcepted\t||ads.example^\t@@||ads.example/ok.js\nallowed\n"
+        std.sys.write_text("asks.txt", "script https://ads.example/\n")?
+        assert run(["-l", "list.txt", "--requests", "asks.txt"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("asks.txt:1: expected")
+    }
+}
+
+test "uses a list of public suffixes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("list.txt", "/x.js$$third-party\n")?
+        std.sys.write_text("psl.dat", "io\ngithub.io\n")?
+        let ask: Vec<str> = ["-l", "list.txt", "-p", "https://b.github.io/", "https://a.github.io/x.js"]
+        assert run(ask) == 0
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("BLOCKED")
+        ask.push("--suffixes=psl.dat")
+        assert run(ask) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("BLOCKED")
+    }
+}
+
+test "says what is wrong" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("list.txt", LIST)?
+        assert run(["https://a.example/"]) == 2
+        assert run(["-l", "none.txt", "https://a.example/"]) == 1
+        assert run(["-l", "list.txt", "-k", "smell", "https://a.example/"]) == 2
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("add at least one filter list")
+        assert said.contains("can't read none.txt")
+        assert said.contains("unknown kind 'smell'")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

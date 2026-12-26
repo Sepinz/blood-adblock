@@ -1,0 +1,36 @@
+/// Where a site's own name starts.
+namespace adblock.tests
+
+const SAMPLE: str = "// ===BEGIN ICANN DOMAINS===\ncom\nuk\nco.uk\n*.ck\n!www.ck\nmuseum\n公司.cn\ncn\n// ===BEGIN PRIVATE DOMAINS===\ngithub.io\n"
+
+test "finds the site in a host name" {
+    let s = adblock.Suffixes.parse(SAMPLE)
+    for (host, site) in [
+        ("example.com", "example.com"), ("a.b.example.com", "example.com"), ("example.co.uk", "example.co.uk"),
+        ("a.example.co.uk", "example.co.uk"), ("com", "com"), ("co.uk", "co.uk"), ("a.b.ck", "a.b.ck"),
+        ("x.a.b.ck", "a.b.ck"), ("www.ck", "www.ck"), ("x.www.ck", "www.ck"), ("me.github.io", "me.github.io"),
+        ("a.me.github.io", "me.github.io"), ("a.b.unknown", "b.unknown"), ("localhost", "localhost"),
+        ("127.0.0.1", "127.0.0.1"), ("[::1]", "[::1]"), ("", ""), ("a.xn--55qx5d.cn", "a.xn--55qx5d.cn"),
+    ] {
+        assert s.site(host) == site
+    }
+}
+
+test "knows the common endings without a list" {
+    let s = adblock.Suffixes.common()
+    assert s.site("a.shop.co.uk") == "shop.co.uk"
+    assert s.site("a.shop.com.au") == "shop.com.au"
+    assert s.site("a.shop.no") == "shop.no"
+}
+
+test "an engine can be given the full list" {
+    let list = "/x.js$$third-party"
+    let url = "https://a.github.io/x.js"
+    let plain = adblock.Engine.new()
+    let _ = plain.add(list)
+    assert !plain.check(url, "https://b.github.io/", .Script).is_blocked()
+    let full = adblock.Engine.with_suffixes(adblock.Suffixes.parse(SAMPLE))
+    let _ = full.add(list)
+    assert full.check(url, "https://b.github.io/", .Script).is_blocked()
+    assert !full.check(url, "https://a.github.io/", .Script).is_blocked()
+}

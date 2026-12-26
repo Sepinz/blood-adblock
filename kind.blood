@@ -1,0 +1,50 @@
+/// The kinds of request a rule can be for.
+namespace adblock
+
+/// What a request is for. `Document` is a page the person opens, and `Popup` one that a page opens.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    Document, Subdocument, Script, Stylesheet, Image, Font, Media, Object, Xhr, Ping, WebSocket, WebRtc, Popup, Other,
+}
+
+/// Every name rules use for a kind, the usual one first.
+const KIND_NAMES: [(str, Kind); 27] = [
+    ("document", .Document), ("doc", .Document), ("main_frame", .Document), ("subdocument", .Subdocument),
+    ("frame", .Subdocument), ("sub_frame", .Subdocument), ("script", .Script), ("stylesheet", .Stylesheet),
+    ("css", .Stylesheet), ("image", .Image), ("img", .Image), ("font", .Font), ("media", .Media), ("object", .Object),
+    ("object-subrequest", .Object), ("xmlhttprequest", .Xhr), ("xhr", .Xhr), ("fetch", .Xhr), ("ping", .Ping),
+    ("beacon", .Ping), ("websocket", .WebSocket), ("webrtc", .WebRtc), ("popup", .Popup), ("popunder", .Popup),
+    ("other", .Other), ("background", .Image), ("imageset", .Image),
+]
+
+const ALL_KINDS: u32 = 0x3fff
+
+/// What a rule covers when it names no kinds: everything a page loads, but no pages being opened.
+const LOADED_KINDS: u32 = 0x2ffe
+
+fn Kind.bit(k: Kind) -> u32 {
+    match k {
+        .Document => 0x0001,
+        .Subdocument => 0x0002,
+        .Script => 0x0004,
+        .Stylesheet => 0x0008,
+        .Image => 0x0010,
+        .Font => 0x0020,
+        .Media => 0x0040,
+        .Object => 0x0080,
+        .Xhr => 0x0100,
+        .Ping => 0x0200,
+        .WebSocket => 0x0400,
+        .WebRtc => 0x0800,
+        .Popup => 0x1000,
+        .Other => 0x2000,
+    }
+}
+
+/// The kind that rules and browsers call `name`, such as `script`, `xhr` or `main_frame`.
+pub fn Kind.named(name: str) -> Option<Kind> {
+    for (known, kind) in KIND_NAMES {
+        if known == name { return .Some(kind) }
+    }
+    .None
+}

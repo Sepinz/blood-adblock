@@ -1,0 +1,119 @@
+/// Lists and addresses that are odd, broken or made to cause trouble.
+namespace adblock.tests
+
+test "a very long address is answered in time" {
+    let engine = adblock.Engine.new()
+    for i in 0..300 { let _ = engine.add("/ads/*/x$i/ads^\n||x$i.a.example/ads/\n") }
+    let long = "ads/".repeat(50_000)
+    assert !engine.check("https://ok.example/$long", PAGE, .Script).is_blocked()
+    let host = "a.".repeat(50_000)
+    assert !engine.check("https://${host}example/", PAGE, .Script).is_blocked()
+    assert !engine.check("https://ok.example/", "https://${host}example/", .Script).is_blocked()
+    assert engine.check("https://ok.example/ads/x7/x7/ads/$long", PAGE, .Script).is_blocked()
+}
+
+test "padding an address does not switch off a regular expression" {
+    let pad = "/".repeat(20_000)
+    let rule = "/^https?:\\/\\/.*\\/.*sw[0-9._].*/$$script"
+    assert blocks(rule, "https://cdn.example/sw1.js?$pad")
+    assert blocks("||cdn.example^\n@@/^https?:\\/\\/.*\\/.*ok[0-9._].*Z/", "https://cdn.example/sw1.js?$pad")
+}
+
+test "a page made by a page counts as the same site" {
+    let page = "blob:https://news.example/1f0c"
+    assert blocks_as("/a.js$$third-party", "https://cdn.example/a.js", page, .Script)
+    assert blocks_as("/a.js$$domain=news.example", "https://cdn.example/a.js", page, .Script)
+    assert !blocks_as("/a.js\n@@||news.example^$$document", "https://cdn.example/a.js", page, .Script)
+}
+
+test "a page exception does not cover leaving the page" {
+    let list = "||ads.example^$$document,popup\n@@||news.example^$$document"
+    assert blocks_as(list, "https://ads.example/", PAGE, .Document)
+    assert !blocks_as(list, "https://ads.example/", PAGE, .Popup)
+    assert !blocks_as("||news.example^$$document\n@@||news.example^$$document", PAGE, PAGE, .Document)
+}
+
+test "comments in hosts files can hold anything" {
+    assert blocks("0.0.0.0 ads.example ## why", "https://ads.example/")
+    assert blocks("0.0.0.0 ads.example.", "https://ads.example/")
+}
+
+test "a mark at the start of a file is not part of the first line" {
+    assert blocks("\u{feff}0.0.0.0 ads.example\n", "https://ads.example/")
+    assert blocks("\u{feff}||ads.example^", "https://ads.example/")
+    assert adblock.Suffixes.parse("\u{feff}io\n").site("a.b.io") == "b.io"
+    assert adblock.Suffixes.parse("\u{feff}github.io\n").site("a.b.github.io") == "b.github.io"
+}
+
+test "rules that hang on a condition are left out and reported" {
+    let engine = adblock.Engine.new()
+    let report = engine.add("||a.example^\n!#if env_mobile\n||b.example^\n!#if x\n||c.example^\n!#endif\nd.example##.ad\n!#else\n||e.example^\n!#endif\n||f.example^\n!#endif\n||g.example^\n!#include more.txt\n")
+    assert report.rules == 3
+    let lines = report.skipped.map { s => s.line }
+    assert lines == [3, 5, 7, 9, 14]
+    assert report.skipped[0].why.contains("!#if")
+}
+
+test "lines that could never match are reported" {
+    let engine = adblock.Engine.new()
+    let report = engine.add("||a.example^$$third-party, script\nexample.com$$$$script[tag-content=\"x\"]\n192.168.1.1 lan.example\n/a b/\n")
+    assert report.rules == 1
+    assert report.skipped.len() == 3
+}
+
+test "badfilter goes by what a rule says, not how it is spelled" {
+    for (rule, bad) in [
+        ("||a.example^$$3p", "||a.example^$$third-party,badfilter"), ("||a.example^$$script", "||a.example^$$Script,BadFilter"),
+        ("||a.example^$$xhr,domain=x.example|y.example", "||a.example^$$from=y.example|x.example,badfilter,xmlhttprequest"),
+        ("||A.example^", "||a.example^$$badfilter"), ("0.0.0.0 a.example", "||a.example^$$badfilter"),
+    ] {
+        for list in ["$rule\n$bad", "$bad\n$rule"] {
+            let engine = adblock.Engine.new()
+            let _ = engine.add(list)
+            assert engine.len() == 0
+        }
+    }
+    for (rule, bad) in [
+        ("||a.example^$$script", "||a.example^$$image,badfilter"), ("||a.example^$$3p", "||a.example^$$1p,badfilter"),
+        ("||a.example^$$important", "||a.example^$$badfilter"), ("@@||a.example^", "||a.example^$$badfilter"),
+        ("||a.example/B$$match-case", "||a.example/b$$match-case,badfilter"), ("||a.example^$$domain=x.example", "||a.example^$$domain=~x.example,badfilter"),
+        ("||a.example^$$domain=x.example", "||a.example^$$to=x.example,badfilter"), ("||a.example^", "||a.example^$$redirect=noopjs,badfilter"),
+        ("||a.example^$$domain=x.*", "||a.example^$$domain=x,badfilter"),
+    ] {
+        let engine = adblock.Engine.new()
+        let _ = engine.add("$rule\n$bad")
+        assert engine.len() == 1
+    }
+}
+
+test "lines that look alike are told apart" {
+    let engine = adblock.Engine.new()
+    let report = engine.add("/a#b.js\nx.example#%#code\nx.example#$$#code\n@@||x.example^$$csp\n@@||x.example^$$csp=script-src\n@@$$script,domain=x.example\n/ads$$,\n")
+    assert report.hiding == 3
+    assert report.rules == 3
+    assert report.skipped.map { s => s.line } == [5]
+}
+
+test "a list of sites with a mistake in it is reported" {
+    for site in ["a b", "a.example|", "~", "[x", "x]", "a/b", "a.example|b/c.example"] {
+        let engine = adblock.Engine.new()
+        let report = engine.add("/a.js$$domain=$site")
+        assert report.rules == 0
+        assert report.skipped.len() == 1
+    }
+}
+
+test "a host can be as long as names get, and no longer" {
+    let label = "a".repeat(49)
+    let host = "$label.$label.$label.$label.$label.exa"
+    assert host.len() == 253
+    assert blocks("||exa^", "https://$host/")
+    assert !blocks("||exa^", "https://b$host/")
+}
+
+test "an address in numbers has no site of its own" {
+    let s = adblock.Suffixes.common()
+    assert s.site("[::ffff:1.2.3.4]") == "[::ffff:1.2.3.4]"
+    assert s.site("1.2.3.4") == "1.2.3.4"
+    assert s.site("1.2.3.a4") == "3.a4"
+}

@@ -1,0 +1,332 @@
+/// What the engine must do, one rule feature at a time.
+namespace adblock.tests
+
+const PAGE: str = "https://news.example/story"
+
+/// Whether a list blocks a script at `url` that a page on another site asks for.
+priv fn blocks(list: str, url: str) -> bool { blocks_as(list, url, PAGE, .Script) }
+
+priv fn blocks_as(list: str, url: str, page: str, kind: adblock.Kind) -> bool {
+    let engine = adblock.Engine.new()
+    let _ = engine.add(list)
+    engine.check(url, page, kind).is_blocked()
+}
+
+test "an empty engine blocks nothing" {
+    assert !blocks("", "https://ads.example/a.js")
+}
+
+test "a domain rule covers the domain and what is under it" {
+    let list = "||ads.example^"
+    assert blocks(list, "https://ads.example/a.js")
+    assert blocks(list, "http://ads.example")
+    assert blocks(list, "https://cdn.ads.example:8080/a.js")
+    assert blocks(list, "https://ADS.example/a.js")
+    assert blocks(list, "https://user:pw@ads.example/a.js")
+    assert blocks(list, "wss://ads.example/live")
+    assert !blocks(list, "https://badads.example/a.js")
+    assert !blocks(list, "https://ads.example.org/a.js")
+    assert !blocks(list, "https://ok.example/?u=ads.example")
+    assert !blocks(list, "https://ads.example@ok.example/")
+}
+
+test "plain text matches anywhere in the address" {
+    assert blocks("/banner/ad", "https://ok.example/banner/ads.gif")
+    assert blocks("&ad_id=", "https://ok.example/x?a=1&ad_id=7")
+    assert !blocks("/banner/ad", "https://ok.example/banner-ad")
+}
+
+test "a star stands for any text" {
+    assert blocks("/ads/*/top.js", "https://ok.example/ads/2026/12/top.js")
+    assert blocks("/ads/*/top.js", "https://ok.example/ads//top.js")
+    assert !blocks("/ads/*/top.js", "https://ok.example/ads/top.js")
+    assert blocks("*/ads/*", "https://ok.example/ads/x")
+    assert blocks("||cdn.example/*/ad.js", "https://cdn.example/v1/ad.js")
+    assert blocks("a*bc*bd", "https://ok.example/abcbcbd")
+}
+
+test "a caret stands for a separator or the end" {
+    let list = "||cdn.example^ads^"
+    assert blocks(list, "https://cdn.example/ads/x")
+    assert blocks(list, "https://cdn.example/ads?x")
+    assert blocks(list, "https://cdn.example/ads")
+    assert !blocks(list, "https://cdn.example/ads-x")
+    assert !blocks(list, "https://cdn.example/ads.js")
+    assert !blocks(list, "https://cdn.example/ads_x")
+    assert !blocks(list, "https://cdn.example/ads%20x")
+}
+
+test "bars tie a rule to the start or the end" {
+    assert blocks("|https://ads.", "https://ads.example/")
+    assert !blocks("|https://ads.", "https://ok.example/?https://ads.")
+    assert blocks("/ad.js|", "https://ok.example/ad.js")
+    assert !blocks("/ad.js|", "https://ok.example/ad.js?v=2")
+    assert blocks("|https://ok.example/|", "https://ok.example/")
+    assert !blocks("|https://ok.example/|", "https://ok.example/a")
+    assert blocks("||ok.example/ad^|", "https://ok.example/ad/")
+}
+
+test "a domain rule may start in the middle of a name" {
+    assert blocks("||ads.", "https://x.ads.example/")
+    assert blocks("||ads.", "https://ads.example/")
+    assert !blocks("||ads.", "https://loads.example/")
+    assert !blocks("||ads.", "https://ok.example/ads.js")
+}
+
+test "letter case only counts when a rule says so" {
+    assert blocks("/BannerAd.", "https://ok.example/bannerad.js")
+    assert blocks("/BannerAd.$$match-case", "https://ok.example/BannerAd.js")
+    assert !blocks("/BannerAd.$$match-case", "https://ok.example/bannerad.js")
+}
+
+test "a rule can name the kinds it is for" {
+    let url = "https://ok.example/ad/1"
+    assert blocks_as("/ad/$$script", url, PAGE, .Script)
+    assert !blocks_as("/ad/$$script", url, PAGE, .Image)
+    assert blocks_as("/ad/$$script,image", url, PAGE, .Image)
+    assert !blocks_as("/ad/$$~script", url, PAGE, .Script)
+    assert blocks_as("/ad/$$~script", url, PAGE, .Image)
+    assert blocks_as("/ad/$$xhr", url, PAGE, .Xhr)
+    assert blocks_as("/ad/$$xmlhttprequest", url, PAGE, .Xhr)
+    assert blocks_as("/ad/$$frame", url, PAGE, .Subdocument)
+}
+
+test "opening a page or a popup needs a rule that says so" {
+    let url = "https://ads.example/"
+    for kind in [adblock.Kind.Document, adblock.Kind.Popup] {
+        assert !blocks_as("||ads.example^", url, PAGE, kind)
+        assert !blocks_as("||ads.example^$$~script", url, PAGE, kind)
+        assert blocks_as("||ads.example^$$all", url, PAGE, kind)
+    }
+    assert blocks_as("||ads.example^$$document", url, PAGE, .Document)
+    assert blocks_as("||ads.example^$$document", url, "", .Document)
+    assert blocks_as("||ads.example^$$popup", url, PAGE, .Popup)
+    assert !blocks_as("||ads.example^$$popup", url, PAGE, .Script)
+}
+
+test "a rule can ask for another site or the same one" {
+    let third = "/track.js$$third-party"
+    let first = "/track.js$$~third-party"
+    let url = "https://cdn.shop.co.uk/track.js"
+    assert blocks_as(third, url, "https://other.co.uk/", .Script)
+    assert !blocks_as(third, url, "https://www.shop.co.uk/", .Script)
+    assert !blocks_as(first, url, "https://other.co.uk/", .Script)
+    assert blocks_as(first, url, "https://www.shop.co.uk/", .Script)
+    assert blocks_as("/track.js$$3p", url, "https://other.co.uk/", .Script)
+    assert blocks_as("/track.js$$1p", url, "https://www.shop.co.uk/", .Script)
+    assert !blocks_as(third, url, "", .Script)
+}
+
+test "a rule can name the sites it works on" {
+    let list = "/ad.js$$domain=news.example|~sport.news.example"
+    let url = "https://cdn.example/ad.js"
+    assert blocks_as(list, url, "https://news.example/", .Script)
+    assert blocks_as(list, url, "https://www.news.example/", .Script)
+    assert !blocks_as(list, url, "https://sport.news.example/", .Script)
+    assert !blocks_as(list, url, "https://a.sport.news.example/", .Script)
+    assert !blocks_as(list, url, "https://other.example/", .Script)
+    assert !blocks_as(list, url, "https://badnews.example/", .Script)
+    assert !blocks_as(list, url, "", .Script)
+    let others = "/ad.js$$domain=~news.example"
+    assert !blocks_as(others, url, "https://news.example/", .Script)
+    assert blocks_as(others, url, "https://other.example/", .Script)
+    let deeper = "/ad.js$$domain=~news.example|sport.news.example"
+    assert !blocks_as(deeper, url, "https://news.example/", .Script)
+    assert blocks_as(deeper, url, "https://sport.news.example/", .Script)
+}
+
+test "a site's name can stand for all its endings" {
+    let list = "/ad.js$$domain=news.*"
+    let url = "https://cdn.example/ad.js"
+    assert blocks_as(list, url, "https://news.com/", .Script)
+    assert blocks_as(list, url, "https://www.news.co.uk/", .Script)
+    assert !blocks_as(list, url, "https://news.shop.com/", .Script)
+    assert !blocks_as(list, url, "https://badnews.com/", .Script)
+}
+
+test "a rule with only sites covers everything they load" {
+    let list = "$$script,third-party,domain=news.example"
+    assert blocks_as(list, "https://cdn.other/x", "https://www.news.example/", .Script)
+    assert !blocks_as(list, "https://cdn.other/x", "https://www.news.example/", .Image)
+    assert !blocks_as(list, "https://cdn.other/x", "https://blog.example/", .Script)
+}
+
+test "denyallow and to look at the address asked for" {
+    let deny = "*$$script,domain=news.example,denyallow=good.example"
+    assert blocks(deny, "https://bad.example/x")
+    assert !blocks(deny, "https://good.example/x")
+    assert !blocks(deny, "https://cdn.good.example/x")
+    let to = "/x$$to=bad.example|~ok.bad.example"
+    assert blocks(to, "https://bad.example/x")
+    assert !blocks(to, "https://ok.bad.example/x")
+    assert !blocks(to, "https://good.example/x")
+}
+
+test "an exception wins over a block" {
+    let list = "||ads.example^\n@@||ads.example/needed.js"
+    assert blocks(list, "https://ads.example/a.js")
+    assert !blocks(list, "https://ads.example/needed.js")
+}
+
+test "an important rule wins over an exception" {
+    let list = "@@||ads.example^\n||ads.example^$$important"
+    assert blocks(list, "https://ads.example/a.js")
+    assert !blocks("$list\n@@||ads.example/ok$$important", "https://ads.example/ok")
+}
+
+test "a page exception covers everything the page loads" {
+    let list = "||ads.example^\n@@||news.example^$$document"
+    assert !blocks(list, "https://ads.example/a.js")
+    assert blocks_as(list, "https://ads.example/a.js", "https://other.example/", .Script)
+    assert blocks("||ads.example^\n@@||news.example^", "https://ads.example/a.js")
+}
+
+test "badfilter takes a rule away, wherever it stands" {
+    let rule = "||ads.example^$$script,third-party"
+    let bad = "||ads.example^$$badfilter,third-party,script"
+    assert blocks(rule, "https://ads.example/a.js")
+    assert !blocks("$rule\n$bad", "https://ads.example/a.js")
+    assert !blocks("$bad\n$rule", "https://ads.example/a.js")
+    assert blocks("||ads.example^\n$bad", "https://ads.example/a.js")
+    let engine = adblock.Engine.new()
+    let _ = engine.add(bad)
+    let _ = engine.add(rule)
+    assert !engine.check("https://ads.example/a.js", PAGE, .Script).is_blocked()
+}
+
+test "a pattern between slashes is a regular expression" {
+    let list = "/^https?:\\/\\/[a-z]{8,}\\.(xyz|top)\\/\\d+$$/$$script,third-party"
+    assert blocks(list, "https://abcdefgh.xyz/123")
+    assert blocks(list, "https://ABCDEFGH.xyz/123")
+    assert !blocks(list, "https://abc.xyz/123")
+    assert !blocks(list, "https://abcdefgh.xyz/123/")
+    assert !blocks_as(list, "https://abcdefgh.xyz/123", PAGE, .Image)
+    assert blocks("/ad(?=s)/", "https://ok.example/ads")
+    assert !blocks("/ad(?=s)/", "https://ok.example/adx")
+    assert !blocks("/AD[0-9]/$$match-case", "https://ok.example/ad1")
+}
+
+test "hosts files work too" {
+    let list = "# a comment\r\n127.0.0.1 localhost\r\n0.0.0.0 ads.example  # why\r\n127.0.0.1\ttrack.example more.example\r\n"
+    assert blocks(list, "https://ads.example/a.js")
+    assert blocks(list, "https://track.example/a.js")
+    assert blocks(list, "https://more.example/a.js")
+    assert !blocks(list, "http://localhost/a.js")
+}
+
+test "addresses that never touch the network are allowed" {
+    let list = "*$$script,domain=news.example\n/ads"
+    for url in ["data:text/javascript,/ads", "blob:https://news.example/ads", "about:blank", "/ads", "", "://", "https://"] {
+        assert !blocks(list, url)
+    }
+}
+
+test "the part after a hash is not sent, so it does not count" {
+    assert !blocks("/ads", "https://ok.example/x#/ads")
+    assert blocks("/x|", "https://ok.example/x#top")
+}
+
+test "names with other letters match how browsers send them" {
+    assert blocks("||bücher.example^", "https://xn--bcher-kva.example/a.js")
+    assert blocks_as("/ad.js$$domain=bücher.example", "https://cdn.example/ad.js", "https://xn--bcher-kva.example/", .Script)
+}
+
+test "the answer names the rules" {
+    let engine = adblock.Engine.new()
+    let _ = engine.add("||ads.example^$$third-party\n@@/needed.")
+    match engine.check("https://ads.example/a.js", PAGE, .Script) {
+        .Blocked { rule } => assert rule == "||ads.example^$$third-party",
+        _ => assert false,
+    }
+    match engine.check("https://ads.example/needed.js", PAGE, .Script) {
+        .Excepted { rule, by } => { assert rule == "||ads.example^$$third-party"; assert by == "@@/needed." }
+        _ => assert false,
+    }
+    assert engine.check("https://ok.example/", PAGE, .Script) == adblock.Verdict.Allowed
+}
+
+test "a report says what was read and what was left out" {
+    let engine = adblock.Engine.new()
+    let text = "[Adblock Plus 2.0]\n! Title: Test\n\n||a.example^\nnews.example##.ad\n#@#.ad\n##.x\nx.example#?#p\n||b.example^$$csp=script-src 'none'\n||c.example^$$shiny\n/(/\n*\n@@||d.example^$$generichide\n"
+    let report = engine.add(text)
+    assert report.rules == 1
+    assert report.hiding == 5
+    assert engine.len() == 1
+    let lines = report.skipped.map { s => s.line }
+    assert lines == [9, 10, 11, 12]
+    assert report.skipped[1].text == "||c.example^$$shiny"
+    assert report.skipped[1].why.contains("shiny")
+}
+
+test "rules this can't follow are left out, never followed halfway" {
+    for option in ["csp=x", "removeparam=utm", "redirect-rule=noopjs", "permissions=x", "header=x", "replace=/a/b/", "inline-script", "method=post", "domain=/ads/", "domain=", "constructor"] {
+        assert !blocks("||ads.example^$$$option", "https://ads.example/a.js")
+    }
+}
+
+test "a stand-in file still means the original is blocked" {
+    assert blocks("||ads.example/a.js$$script,redirect=noopjs", "https://ads.example/a.js")
+    assert blocks_as("||ads.example/*.mp4$$rewrite=abp-resource:blank-mp4,domain=news.example", "https://ads.example/v/1.mp4", PAGE, .Media)
+}
+
+test "a dot after the host name changes nothing" {
+    for list in ["||ads.example^", "||ads.example/a.js", "||ads.example^$$third-party", "://ads.example/"] {
+        assert blocks(list, "https://ads.example./a.js")
+        assert blocks(list, "https://ads.example.:443/a.js") || list == "://ads.example/" || list == "||ads.example/a.js"
+    }
+    assert !blocks_as("/a.js$$third-party", "https://ads.example./a.js", "https://www.ads.example/", .Script)
+    assert blocks_as("/a.js$$domain=news.example", "https://ads.example/a.js", "https://news.example./", .Script)
+    assert blocks_as("/a.js$$match-case", "https://ads.example./a.js", PAGE, .Script)
+}
+
+test "addresses in numbers are hosts like any other" {
+    assert blocks("||[::1]^", "http://[::1]:8080/a.js")
+    assert blocks("||127.0.0.1^", "http://127.0.0.1/a.js")
+    assert blocks_as("/a.js$$third-party", "http://[::1]:80/a.js", "http://[::2]/", .Script)
+    assert !blocks_as("/a.js$$third-party", "http://[::1]:80/a.js", "http://[::1]/", .Script)
+    assert !blocks_as("/a.js$$third-party", "http://10.0.0.1/a.js", "http://10.0.0.1/", .Script)
+    assert blocks_as("/a.js$$third-party", "http://10.0.0.1/a.js", "http://11.0.0.1/", .Script)
+    assert blocks_as("/a.js$$domain=[::1]", "http://ok.example/a.js", "http://[::1]/", .Script)
+}
+
+test "the host ends at the first slash, question mark or backslash" {
+    assert blocks("||ads.example^", "https://ads.example?x")
+    assert blocks("||ads.example^", "https://ads.example\\@ok.example/")
+    assert !blocks("||ads.example^", "https://ok.example?@ads.example/")
+}
+
+test "an important rule needs no exception to work" {
+    let engine = adblock.Engine.new()
+    let _ = engine.add("||ads.example^$$important")
+    assert engine.check("https://ads.example/", PAGE, .Script) == adblock.Verdict.Blocked { rule: "||ads.example^$$important" }
+    let _ = engine.add("@@||ads.example^$$important")
+    assert !engine.check("https://ads.example/", PAGE, .Script).is_blocked()
+}
+
+test "with no page, only opening one counts as the same site" {
+    assert !blocks_as("||ads.example^$$document,third-party", "https://ads.example/", "", .Document)
+    assert blocks_as("||ads.example^$$document,~third-party", "https://ads.example/", "", .Document)
+    assert !blocks_as("/a.js$$domain=ads.example", "https://ads.example/a.js", "", .Script)
+}
+
+test "hosts files count each host and skip the computer's own" {
+    let engine = adblock.Engine.new()
+    let report = engine.add("#####\n#  ads.example text\n####### x\n0.0.0.0 0.0.0.0\n127.0.0.1 localhost.localdomain\n0.0.0.0 a.example b.example\n::1 c.example\n")
+    assert report.rules == 3
+    assert report.hiding == 0
+    assert report.skipped.is_empty()
+    assert !engine.check("http://0.0.0.0/", PAGE, .Script).is_blocked()
+}
+
+test "badfilter only takes away the rule that says the same" {
+    let list = "||a.example^\n||b.example^\n||a.example^$$badfilter\n||c.example^$$script"
+    assert !blocks(list, "https://a.example/")
+    assert blocks(list, "https://b.example/")
+    assert blocks(list, "https://c.example/")
+}
+
+test "a site that can't be one makes the line fail" {
+    for site in ["a b", "a.example|", "~", "[x", "x]", "a/b"] {
+        assert !blocks_as("/a.js$$domain=$site", "https://ok.example/a.js", "https://a.example/", .Script)
+    }
+}

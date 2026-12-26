@@ -1,0 +1,129 @@
+/// Finds the few rules that could be about a request without looking at the rest.
+namespace adblock
+
+/// Rules by a word that any address they match must have. A word is a run of letters, digits and `%`.
+struct Index {
+    /// For each key, the newest rule under it and how many there are.
+    heads: Map<u64, Head>
+    /// For each rule, the one before it under the same key, as places in `ids` and `links`.
+    ids: Vec<u32>
+    links: Vec<u32>
+    /// Rules that have to be tried every time.
+    rest: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Head { last: u32, count: u32 }
+
+const NO_LINK: u32 = 0xffff_ffff
+
+/// What a key stands for, so that a word, a host and a page's host never share one.
+const WORD: u64 = 0xcbf2_9ce4_8422_2325
+const HOST: u64 = 0x9ae1_6a3b_2f90_404f
+const PAGE_HOST: u64 = 0xc3a5_c85c_97cb_3127
+
+fn Index.new() -> Index { Index { heads: Map.new<u64, Head>(), ids: [], links: [], rest: [] } }
+
+@overflow(wrap)
+priv fn hash_byte(hash: u64, b: u8) -> u64 { (hash ^ b.to_u64()) * 0x0000_0100_0000_01b3 }
+
+priv fn hash_text(seed: u64, text: str) -> u64 {
+    let hash = seed
+    for i in 0..text.len() { hash = hash_byte(hash, text.byte(i)) }
+    hash
+}
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '%' }
+
+fn Index.add(mut x: Index, rule: Rule, id: u32) {
+    if rule.pattern is .Host { name } { x.link(hash_text(HOST, name), id); return }
+    if rule.pattern is .Glob { glob } && x.rarest_word(glob) is .Some(key) { x.link(key, id); return }
+    // A rule for only some sites can wait for a request from one of them.
+    let pages: view Vec<Site> = rule.options.pages
+    if !pages.any({ s => !s.not }) || pages.any({ s => s.every_ending && !s.not }) { x.rest.push(id); return }
+    for s in rule.options.pages { if !s.not { x.link(hash_text(PAGE_HOST, s.name), id) } }
+}
+
+fn Index.link(mut x: Index, key: u64, id: u32) {
+    let old = x.heads.lookup(key) ?? Head { last: NO_LINK, count: 0 }
+    x.heads.insert(key, Head { last: x.ids.len().to_u32(), count: old.count + 1 })
+    x.ids.push(id)
+    x.links.push(old.last)
+}
+
+/// The key of the word in a glob that the fewest rules are under so far, or the longest of those.
+/// Only words with a known edge on both sides count: `ads*` can match `adserver`.
+fn Index.rarest_word(x: Index, g: Glob) -> Option<u64> {
+    let body: [u8] = g.body
+    let best: Option<u64> = .None
+    let best_count: u32 = 0
+    let best_len: u64 = 0
+    let at: u64 = 0
+    while at < body.len() {
+        if !is_word_byte(body[at]) { at += 1; continue }
+        let from = at
+        let key = WORD
+        while at < body.len() && is_word_byte(body[at]) {
+            key = hash_byte(key, std.text.ascii_lower(body[at]))
+            at += 1
+        }
+        let left = if from == 0 { g.begin != .Anywhere } else { body[from - 1] != '*' }
+        let right = if at == body.len() { g.to_end } else { body[at] != '*' }
+        if !left || !right { continue }
+        let count: u32 = if x.heads.get_view(key) is .Some(head) { head.count } else { 0 }
+        if best.is_none() || count < best_count || count == best_count && at - from > best_len {
+            best = .Some(key)
+            best_count = count
+            best_len = at - from
+        }
+    }
+    best
+}
+
+/// The first rule that could be about `q` and that `is_it` accepts.
+fn Index.find(x: Index, q: Query, is_it: u32 -> bool) -> Option<u32> {
+    if !x.heads.is_empty() {
+        if x.find_host(HOST, q.address.text[q.address.host_from..q.address.host_to], is_it) is .Some(id) { return .Some(id) }
+        if x.find_host(PAGE_HOST, q.page_host, is_it) is .Some(id) { return .Some(id) }
+        if x.find_word(q.address.text, is_it) is .Some(id) { return .Some(id) }
+    }
+    for id in x.rest { if is_it(id) { return .Some(id) } }
+    .None
+}
+
+/// Looks under `host` and every name it is under.
+fn Index.find_host(x: Index, seed: u64, host: str, is_it: u32 -> bool) -> Option<u32> {
+    let at: Option<u64> = if host.is_empty() { .None } else { .Some(0) }
+    while at is .Some(from) {
+        if x.under(hash_text(seed, host[from..]), is_it) is .Some(id) { return .Some(id) }
+        at = next_label(host, from)
+    }
+    .None
+}
+
+fn Index.find_word(x: Index, text: str, is_it: u32 -> bool) -> Option<u32> {
+    let bytes: [u8] = text
+    // An address can repeat a word thousands of times. Its rules only need one try.
+    let tried = Set.new<u64>()
+    let at: u64 = 0
+    while at < bytes.len() {
+        if !is_word_byte(bytes[at]) { at += 1; continue }
+        let key = WORD
+        while at < bytes.len() && is_word_byte(bytes[at]) {
+            key = hash_byte(key, bytes[at])
+            at += 1
+        }
+        if x.heads.get_view(key) is .None || !tried.insert(key) { continue }
+        if x.under(key, is_it) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+fn Index.under(x: Index, key: u64, is_it: u32 -> bool) -> Option<u32> {
+    let at: u32 = if x.heads.get_view(key) is .Some(head) { head.last } else { NO_LINK }
+    while at != NO_LINK {
+        if is_it(x.ids[at]) { return .Some(x.ids[at]) }
+        at = x.links[at]
+    }
+    .None
+}

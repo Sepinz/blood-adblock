@@ -1,0 +1,95 @@
+/// Command line for `blockcheck`.
+namespace blockcheck
+
+const VERSION: str = "blockcheck 0.1.0"
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(short: "l", value_name: "FILE", help: "a filter list or hosts file; repeat it for more") priv list: Vec<str>,
+    @cli.Command(short: "p", value_name: "URL", help: "the page that asks (default: a page on some other site)") priv page: Option<str>,
+    @cli.Command(short: "k", value_name: "KIND", help: "what is asked for: script (default), image, xhr, document, ...") priv kind: Option<str>,
+    @cli.Command(value_name: "FILE", help: "the Public Suffix List, to tell sites apart exactly") priv suffixes: Option<str>,
+    @cli.Command(value_name: "FILE", help: "check a file of requests: KIND, page and URL on each line, with tabs between") priv requests: Option<str>,
+    @cli.Command(help: "show the lines that were left out and why") priv skipped: bool,
+    @cli.Command(positional: true, value_name: "URL", help: "addresses to check") priv urls: Vec<str>,
+}
+
+/// Stands for a page that is not on the same site as anything.
+const ELSEWHERE: str = "https://blockcheck.invalid/"
+
+/// Why the program stops: the message to print and the exit code.
+priv struct Fault { why: str, code: u8 = 1 }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } { run(std.os.args()) }
+
+/// Runs the program with `args` and returns its exit code: 0, 1 for a failure, or 2 for bad usage.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = cli.parse_versioned<Cli>("blockcheck", VERSION, args) catch { u => return cli.report(move u) }
+    try {
+        check(options)?
+        0
+    } catch {
+        Fault { why, code } => {
+            std.sys.Stdio.eprintln("blockcheck: $why")
+            code
+        }
+    }
+}
+
+priv fn check(options: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    if options.list.is_empty() { fail Fault { why: "add at least one filter list with --list FILE", code: 2 } }
+    let kind = kind_named(options.kind ?? "script")?
+    let suffixes = if options.suffixes is .Some(path) { adblock.Suffixes.parse(read(path)?) } else { adblock.Suffixes.common() }
+    let engine = adblock.Engine.with_suffixes(move suffixes)
+    let out = std.bytes.Bytes.new()
+    for path in options.list {
+        let report = engine.add(read(path)?)
+        if options.skipped { list_skipped(mut out, path, report) }
+        std.sys.Stdio.eprintln("$path: ${report.rules} rules, ${report.hiding} about hiding parts of pages (not used), ${report.skipped.len()} left out")
+    }
+    for url in options.urls { explain(mut out, url, engine.check(url, options.page ?? ELSEWHERE, kind)) }
+    if options.requests is .Some(path) { check_file(mut out, engine, path)? }
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out) catch {
+        std.sys.IoError { kind, .. } => fail Fault { why: "can't write standard output: $kind" }
+    }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Fault { why: "can't read $path: $kind" }
+        std.Malformed { .. } => fail Fault { why: "$path is not UTF-8 text" }
+    }
+}
+
+priv fn kind_named(name: str) -> adblock.Kind fails { Fault } {
+    adblock.Kind.named(std.text.ascii_lower_str(name)) ?? fail Fault { why: "unknown kind '$name'; try script, image, xhr or document", code: 2 }
+}
+
+priv fn list_skipped(mut out: std.bytes.Bytes, path: str, report: adblock.Report) {
+    for s in report.skipped { out.push_str("$path:${s.line}: ${s.why}: ${s.text}\n") }
+}
+
+priv fn explain(mut out: std.bytes.Bytes, url: str, verdict: adblock.Verdict) {
+    match verdict {
+        .Allowed => out.push_str("allowed  $url\n"),
+        .Blocked { rule } => out.push_str("BLOCKED  $url\n         by $rule\n"),
+        .Excepted { rule, by } => out.push_str("allowed  $url\n         $rule would block it, but $by makes an exception\n"),
+    }
+}
+
+/// Prints one line for each request in the file at `path`: `blocked`, `excepted` or `allowed`, and the rules.
+priv fn check_file(mut out: std.bytes.Bytes, engine: adblock.Engine, path: str) needs { std.sys.Fs } fails { Fault } {
+    let text = read(path)?
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() != 3 { fail Fault { why: "$path:$number: expected KIND, page and URL with tabs between" } }
+        match engine.check(parts[2], parts[1], kind_named(parts[0])?) {
+            .Allowed => out.push_str("allowed\n"),
+            .Blocked { rule } => out.push_str("blocked\t$rule\n"),
+            .Excepted { rule, by } => out.push_str("excepted\t$rule\t$by\n"),
+        }
+    }
+}

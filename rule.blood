@@ -1,0 +1,152 @@
+/// One rule of a filter list.
+namespace adblock
+
+struct Rule {
+    text: str
+    exception: bool
+    pattern: Pattern
+    options: Options
+}
+
+/// What a line of a filter list turned out to be.
+enum Line {
+    /// A comment, a heading or nothing.
+    Blank
+    /// About hiding parts of a page, which is not a matter of requests.
+    Hiding
+    /// Hosts from a hosts file.
+    Hosts { names: Vec<str> }
+    Rule { rule: Rule }
+}
+
+/// A request, with what rules ask about it worked out once.
+struct Query {
+    address: Address
+    host: str
+    page_host: str
+    kind: u32
+    third_party: bool
+    /// Where the public suffix of `page_host` and `host` start, for `google.*`.
+    page_suffix: u64
+    host_suffix: u64
+}
+
+fn Line.parse(line: str) -> Line fails { Unsupported } {
+    let text = std.text.trim(line)
+    if text.is_empty() || text.starts_with("!") || text.starts_with("[Adblock") || text.starts_with("[uBlock") { return .Blank }
+    if is_comment(text) { return .Blank }
+    if hosts_line(text) is .Some(names) { return .Hosts { names } }
+    if is_hiding(text) { return .Hiding }
+    if text.starts_with("#") { return .Blank }
+    let rule = Rule.parse(text)?
+    if rule.options.hiding { return .Hiding }
+    .Rule { rule }
+}
+
+/// Whether a line has one of the marks for hiding: `##`, `#@#`, `#?#`, `#$$#`, `#%#` and mixes of them.
+priv fn is_hiding(text: str) -> bool {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        if bytes[i] != '#' { continue }
+        let j = i + 1
+        while j < bytes.len() && j < i + 4 && (bytes[j] == '@' || bytes[j] == '?' || bytes[j] == '$' || bytes[j] == '%') { j += 1 }
+        if j < bytes.len() && bytes[j] == '#' { return true }
+    }
+    false
+}
+
+/// Whether a line of a hosts file is a comment such as `# text` or `#####`.
+priv fn is_comment(text: str) -> bool {
+    if !text.starts_with("#") { return false }
+    let at: u64 = 1
+    while at < text.len() && text.byte(at) == '#' { at += 1 }
+    at == text.len() || text.byte(at) == ' ' || text.byte(at) == '\t'
+}
+
+/// The hosts on a line of a hosts file, such as `0.0.0.0 ads.example`, without the computer's own.
+priv fn hosts_line(text: str) -> Option<Vec<str>> {
+    // Every line of every list comes by here, and hardly any has a space in it.
+    if !text.contains(" ") && !text.contains("\t") { return .None }
+    let end = std.text.find(text, "#") ?? text.len()
+    let words = std.text.split_whitespace(text[..end].clone())
+    if words.len() < 2 || !(words[0] is "0.0.0.0" | "127.0.0.1" | "::" | "::1" | "fe80::1%lo0" | "255.255.255.255" | "ff00::0" | "ff02::1" | "ff02::2") { return .None }
+    let names: Vec<str> = []
+    for i in 1..words.len() {
+        let name = host_name(words[i])
+        if is_name(name) && name.contains(".") && !is_number(name) && !name.ends_with(".localdomain") { names.push(move name) }
+    }
+    .Some(names)
+}
+
+fn Rule.parse(text: str) -> Rule fails { Unsupported } {
+    let exception = text.starts_with("@@")
+    let from: u64 = if exception { 2 } else { 0 }
+    let to = text.len()
+    let options = Options {}
+    if options_start(text) is .Some(at) && at > from {
+        options = Options.parse(text[at..].clone(), exception)?
+        to = at - 1
+    }
+    let body = text[from..to].clone()
+    if !is_regex(body) {
+        if body.contains(" ") || body.contains("\t") { fail Unsupported { why: "it has a space in it, and addresses never do" } }
+        if body.contains("$$$$") { fail Unsupported { why: "it changes pages, which isn't supported" } }
+    }
+    let pattern = Pattern.parse(body, options.cased) catch {
+        regex.Refused { why, .. } => fail Unsupported { why: "its regular expression can't be read: $why" }
+    }
+    let rule = Rule { text: text.clone(), exception, pattern, options }
+    if rule.is_everything() { fail Unsupported { why: "it covers every request" } }
+    rule
+}
+
+/// Whether a rule has nothing that limits it. Such a rule is most likely a mistake, and would block the whole web.
+fn Rule.is_everything(r: Rule) -> bool {
+    r.pattern.is_everything() && r.options.kinds == LOADED_KINDS && r.options.party == .Any && !r.options.bad
+        && r.options.pages.is_empty() && r.options.targets.is_empty()
+}
+
+fn Rule.for_host(name: str) -> Rule {
+    Rule { text: "||$name^", exception: false, pattern: .Host { name: name.clone() }, options: Options {} }
+}
+
+/// A form that two rules share if they say the same, however they spell it and whether one has `badfilter`.
+fn Rule.same_as(r: Rule) -> str {
+    let o: view Options = r.options
+    let to = if options_start(r.text) is .Some(at) { at - 1 } else { r.text.len() }
+    let pattern = if o.cased { r.text[..to].clone() } else { std.text.ascii_lower_str(r.text[..to].clone()) }
+    let party: u32 = match o.party { .Any => 0, .Third => 1, .First => 2 }
+    "$pattern ${o.kinds} $party ${o.important} ${o.cased} ${sites_form(o.pages)} ${sites_form(o.targets)} ${sites_form(o.spared)} ${o.stand_in}"
+}
+
+/// The sites in a list in a fixed order.
+priv fn sites_form(list: Vec<Site>) -> str {
+    let names: Vec<str> = []
+    for s in list { names.push("${if s.not { "~" } else { "" }}${s.name}${if s.every_ending { ".*" } else { "" }}") }
+    names.sort()
+    std.text.join(names, "|")
+}
+
+fn Rule.matches(r: Rule, q: Query) -> bool {
+    let o: view Options = r.options
+    if o.kinds & q.kind == 0 { return false }
+    if o.party == .Third && !q.third_party || o.party == .First && q.third_party { return false }
+    if !o.spared.is_empty() && covers(o.spared, q.host, q.host_suffix) { return false }
+    covers(o.pages, q.page_host, q.page_suffix) && covers(o.targets, q.host, q.host_suffix) && r.pattern.matches(q.address, !r.exception)
+}
+
+/// Whether a list of sites includes `host`. The longest name that fits decides. If none does, a list
+/// that only says what to leave out includes the rest, and so does an empty one.
+priv fn covers(list: Vec<Site>, host: str, suffix: u64) -> bool {
+    let best: u64 = 0
+    let answer = true
+    let names_some = false
+    for site in list {
+        if !site.not { names_some = true }
+        let shown: u64 = if site.every_ending { if suffix == 0 { 0 } else { suffix - 1 } } else { host.len() }
+        if site.name.len() < best || shown == 0 || !is_under(host[..shown], site.name) { continue }
+        best = site.name.len()
+        answer = !site.not
+    }
+    if best == 0 { !names_some } else { answer }
+}

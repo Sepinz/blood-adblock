@@ -1,0 +1,162 @@
+/// The part of a rule after `$`, which limits what it's about.
+namespace adblock
+
+/// Why a line was left out.
+priv struct Unsupported { why: str }
+
+@derive(Eq, Copy)
+priv enum Party { Any, Third, First }
+
+/// A host in a list of them. `every_ending` is for names such as `google.*`.
+priv struct Site { name: str, not: bool, every_ending: bool }
+
+struct Options {
+    kinds: u32 = LOADED_KINDS,
+    party: Party = .Any,
+    important: bool = false,
+    cased: bool = false,
+    /// Takes away the rule it's otherwise the same as.
+    bad: bool = false,
+    /// The file served in place of what's blocked. Here it only tells rules apart.
+    stand_in: str = "",
+    /// Is only about hiding parts of a page.
+    hiding: bool = false,
+    pages: Vec<Site> = [],
+    targets: Vec<Site> = [],
+    spared: Vec<Site> = [],
+}
+
+/// Where the options start in a rule: after the first `$` that only options follow.
+priv fn options_start(rule: str) -> Option<u64> {
+    let at = std.text.find(rule, "$$") ?? return .None
+    loop {
+        if is_options(rule[at + 1..]) { return .Some(at + 1) }
+        at = std.text.find_from(rule, "$$", at + 1) ?? return .None
+    }
+}
+
+priv fn is_options(text: str) -> bool {
+    let bytes: [u8] = text
+    let start = true
+    let value = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == ',' {
+            if start { return false }
+            start = true
+            value = false
+        } else if value {
+            continue
+        } else if b == '~' && start && i + 1 < bytes.len() {
+            continue
+        } else if b == '=' && !start {
+            value = true
+        } else if std.text.is_ascii_alnum(b) || b == '-' || b == '_' {
+            start = false
+        } else {
+            return false
+        }
+    }
+    !start
+}
+
+fn Options.parse(text: str, exception: bool) -> Options fails { Unsupported } {
+    let o = Options {}
+    let wanted: u32 = 0
+    let unwanted: u32 = 0
+    for part in text.split(",") {
+        let (name, value) = split_value(part)
+        let not = name.starts_with("~")
+        let bare = if not { name[1..].clone() } else { name.clone() }
+        if Kind.named(bare) is .Some(kind) && value.is_none() {
+            if not { unwanted = unwanted | kind.bit() } else { wanted = wanted | kind.bit() }
+        } else if party_named(name) is .Some(party) && value.is_none() {
+            o.party = party
+        } else if value is .Some(v) {
+            read_value(mut o, name, v)?
+        } else if name == "all" {
+            wanted = wanted | ALL_KINDS
+        } else {
+            read_flag(mut o, name, exception)?
+        }
+    }
+    // `$~script` and `$~document` start from what rules cover by themselves.
+    if wanted != 0 { o.kinds = wanted }
+    o.kinds = o.kinds & (ALL_KINDS ^ unwanted)
+    if wanted != 0 { o.hiding = false }
+    if o.kinds == 0 { fail Unsupported { why: "its options leave no kind of request" } }
+    o
+}
+
+priv fn split_value(part: str) -> (str, Option<str>) {
+    let at = std.text.find(part, "=") ?? return (std.text.ascii_lower_str(part), .None)
+    (std.text.ascii_lower_str(part[..at].clone()), .Some(part[at + 1..].clone()))
+}
+
+priv fn party_named(name: str) -> Option<Party> {
+    match name {
+        "third-party" | "3p" | "~first-party" | "~1p" => .Some(.Third),
+        "first-party" | "1p" | "~third-party" | "~3p" => .Some(.First),
+        _ => .None,
+    }
+}
+
+priv fn read_flag(mut o: Options, name: str, exception: bool) fails { Unsupported } {
+    match name {
+        "important" => { o.important = true }
+        "match-case" => { o.cased = true }
+        "badfilter" => { o.bad = true }
+        "elemhide" | "ehide" | "generichide" | "ghide" | "specifichide" | "shide" => { o.hiding = true }
+        // In an exception this only turns off other `csp` rules, and there are none here.
+        "csp" => { if !exception { fail unknown(name) }; o.hiding = true }
+        // Old names for blocking with an empty stand-in.
+        "empty" => {}
+        "mp4" => {}
+        _ => { if !is_filler(name) { fail unknown(name) } }
+    }
+}
+
+priv fn read_value(mut o: Options, name: str, value: str) fails { Unsupported } {
+    match name {
+        "domain" | "from" => { o.pages = sites(value)? }
+        "to" => { o.targets = sites(value)? }
+        "denyallow" => { o.spared = sites(value)? }
+        // The request is blocked and a stand-in file is served. Here it's just blocked.
+        "redirect" | "rewrite" => { o.stand_in = value.clone() }
+        _ => fail unknown(name),
+    }
+}
+
+priv fn unknown(name: str) -> Unsupported { Unsupported { why: "the option '$name' isn't supported" } }
+
+/// Whether `name` is `_` or a row of them, which rules use as spacing.
+priv fn is_filler(name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) != '_' { return false } }
+    !name.is_empty()
+}
+
+/// Reads hosts with `|` between them, such as `a.example|~b.a.example|google.*`.
+priv fn sites(value: str) -> Vec<Site> fails { Unsupported } {
+    let list: Vec<Site> = []
+    for part in value.split("|") {
+        let not = part.starts_with("~")
+        let name = if not { part[1..].clone() } else { part.clone() }
+        let every_ending = name.ends_with(".*")
+        if every_ending { name = name[..name.len() - 2].clone() }
+        if name.is_empty() || !is_name(name) { fail Unsupported { why: "'$part' isn't a site" } }
+        list.push(Site { name: host_name(name), not, every_ending })
+    }
+    list
+}
+
+/// A host name from a list, spelled as addresses spell it and without a dot at the end.
+priv fn host_name(name: str) -> str {
+    let host = ascii_host(name)
+    if host.len() > 1 && host.ends_with(".") { host[..host.len() - 1].clone() } else { host }
+}
+
+priv fn is_name(name: str) -> bool {
+    if name.starts_with("[") && name.ends_with("]") { return true }
+    for i in 0..name.len() { if !is_name_byte(name.byte(i)) { return false } }
+    true
+}

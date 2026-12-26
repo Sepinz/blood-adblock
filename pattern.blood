@@ -1,0 +1,143 @@
+/// The part of a rule that says which addresses it is about.
+namespace adblock
+
+enum Pattern {
+    /// `||example.com^`: a host and everything under it.
+    Host { name: str }
+    Glob { glob: Glob }
+    Regex { matcher: Box<regex.PcreMatcher> }
+}
+
+/// Where a match may begin.
+@derive(Eq, Copy)
+priv enum Begin { Anywhere, Start, Label }
+
+/// Text with `*` for anything and `^` for a separator.
+struct Glob { body: str, begin: Begin, to_end: bool, cased: bool }
+
+/// Reads what stands before a rule's options.
+fn Pattern.parse(text: str, cased: bool) -> Pattern fails { regex.Refused } {
+    if is_regex(text) {
+        let options = regex.PcreOptions { case_insensitive: !cased, need_captures: false }
+        return .Regex { matcher: Box.new(regex.compile_pcre_with(text[1..text.len() - 1].clone(), options)?) }
+    }
+    let glob = Glob.parse(text, cased)
+    if host_rule(glob) is .Some(name) { return .Host { name } }
+    .Glob { glob }
+}
+
+priv fn is_regex(text: str) -> bool { text.len() > 2 && text.starts_with("/") && text.ends_with("/") }
+
+fn Glob.parse(text: str, cased: bool) -> Glob {
+    let begin: Begin = if text.starts_with("||") { .Label } else if text.starts_with("|") { .Start } else { .Anywhere }
+    let from: u64 = match begin { .Label => 2, .Start => 1, .Anywhere => 0 }
+    let to = text.len()
+    let to_end = to > from && text.ends_with("|")
+    if to_end { to -= 1 }
+    while from < to && text.byte(from) == '*' {
+        from += 1
+        begin = .Anywhere
+    }
+    while to > from && text.byte(to - 1) == '*' {
+        to -= 1
+        to_end = false
+    }
+    let body = text[from..to].clone()
+    if begin == .Label { body = ascii_name(body) }
+    if !cased { body = std.text.ascii_lower_str(body) }
+    Glob { body, begin, to_end, cased }
+}
+
+/// `body` with the host name it starts with spelled as addresses spell it.
+priv fn ascii_name(body: str) -> str {
+    if std.text.is_ascii(body) { return body.clone() }
+    let to: u64 = 0
+    while to < body.len() && is_name_byte(body.byte(to)) { to += 1 }
+    let name = ascii_host(body[..to].clone())
+    name.push(body[to..])
+    name
+}
+
+/// Whether a byte can be in a host name, counting letters outside ASCII.
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' || b >= 128 }
+
+/// The host name, if a glob is nothing but one.
+priv fn host_rule(g: Glob) -> Option<str> {
+    if g.begin != .Label || g.cased || g.body.len() < 2 || !g.body.ends_with("^") { return .None }
+    let to = g.body.len() - 1
+    for i in 0..to { if !is_name_byte(g.body.byte(i)) { return .None } }
+    if g.body.byte(to - 1) == '.' || g.body.byte(0) == '.' { return .None }
+    .Some(g.body[..to].clone())
+}
+
+/// Whether the pattern could never tell two addresses apart.
+fn Pattern.is_everything(p: Pattern) -> bool {
+    match p {
+        .Glob { glob } => glob.body.is_empty() && !glob.to_end,
+        _ => false,
+    }
+}
+
+/// Whether the pattern fits. `unsure` is the answer when a regular expression takes too much work to
+/// tell, as a page can arrange with a long address.
+fn Pattern.matches(p: Pattern, address: Address, unsure: bool) -> bool {
+    match p {
+        .Host { name } => is_under(address.text[address.host_from..address.host_to], name),
+        .Glob { glob } => glob.matches(address),
+        .Regex { matcher } => try { matcher.view().try_is_match(address.raw)? } catch { regex.MatchLimitExceeded {} => unsure },
+    }
+}
+
+fn Glob.matches(g: Glob, address: Address) -> bool {
+    let text: [u8] = if g.cased { address.raw } else { address.text }
+    let body: [u8] = g.body
+    match g.begin {
+        .Anywhere => glob_matches(body, text, 0, true, g.to_end),
+        .Start => glob_matches(body, text, 0, false, g.to_end),
+        .Label => {
+            for at in address.host_from..address.host_to {
+                if at != address.host_from && text[at - 1] != '.' { continue }
+                if glob_matches(body, text, at, false, g.to_end) { return true }
+            }
+            false
+        }
+    }
+}
+
+/// Matches `body` against `text` from `from`, or from there on if it is `loose`. After a mismatch it
+/// only needs to retry from the last star: an earlier one can't do better.
+priv fn glob_matches(body: [u8], text: [u8], from: u64, loose: bool, to_end: bool) -> bool {
+    let b: u64 = 0
+    let t = from
+    let star: Option<u64> = if loose { .Some(0) } else { .None }
+    let retry = from
+    loop {
+        if b == body.len() {
+            if !to_end || t == text.len() { return true }
+        } else if body[b] == '*' {
+            b += 1
+            star = .Some(b)
+            retry = t
+            continue
+        } else if t < text.len() {
+            if body[b] == text[t] || body[b] == '^' && is_separator(text[t]) {
+                b += 1
+                t += 1
+                continue
+            }
+        } else if body[b] == '^' {
+            b += 1
+            continue
+        }
+        let .Some(again) = star else { return false }
+        if retry >= text.len() { return false }
+        retry += 1
+        t = retry
+        b = again
+    }
+}
+
+/// What `^` stands for: anything but a letter, a digit, or one of `_-.%`.
+priv fn is_separator(b: u8) -> bool {
+    !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '%' || b >= 128)
+}

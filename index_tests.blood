@@ -1,0 +1,69 @@
+/// Checks that hold for any rules and requests, tried on ones put together from awkward pieces.
+namespace adblock
+
+const RULE_PIECES: [str; 40] = [
+    "||", "|", "*", "^", ".", "/", "@@", "$$", "$$script", "$$third-party", "$$~image", "$$important", "$$badfilter", "$$document",
+    "$$match-case", "$$domain=a.com", "$$domain=~b.a.com|a.com", "$$domain=a.*", ",xhr", ",domain=b.com", ",denyallow=ads.com",
+    "ads", "AD", "ad", "a", "b", "a.com", "b.a.com", "ads.com", "com", "http", "://", "?", "=", "%20", "_", "-", "ü", "##", "/a[bd]+/",
+]
+
+const URL_PIECES: [str; 24] = [
+    "ads", "ad", "AD", "a", "b", ".", "/", "?", "=", "&", "%20", "_", "-", ":", "@", "#", "a.com", "b.a.com", "ads.com", "com", "ü", "[", "]", "|",
+]
+
+const PAGES: [str; 6] = ["https://a.com/", "https://b.a.com/ad", "http://ads.com/", "https://a.co.uk", "", "about:blank"]
+
+priv fn random_list(mut random: std.Tape) -> str {
+    let out = ""
+    for _ in 0..random.pick(12) {
+        for _ in 0..1 + random.pick(6) { out.push(RULE_PIECES[random.pick(40)]) }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn random_url(mut random: std.Tape) -> str {
+    let out = if random.pick(12) == 0 { "" } else { "https://" }
+    for _ in 0..random.pick(9) { out.push(URL_PIECES[random.pick(24)]) }
+    out
+}
+
+/// Whether any rule that `wanted` accepts is about `q`, found by trying every one.
+priv fn any_rule(e: Engine, q: Query, wanted: Rule -> bool) -> bool {
+    for i in 0..e.rules.len() {
+        if !e.dead.contains(i.to_u32()) && wanted(e.rules[i]) && e.rules[i].matches(q) { return true }
+    }
+    false
+}
+
+test "the index finds a rule exactly when trying every rule does" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    for _ in 0..60 {
+        let engine = Engine.new()
+        let _ = engine.add(random_list(mut random))
+        for _ in 0..6 {
+            let kind = [Kind.Script, Kind.Image, Kind.Xhr, Kind.Document][random.pick(4)]
+            let url = random_url(mut random)
+            let .Some(q) = engine.query(url, PAGES[random.pick(6)], kind) else { assert Address.parse(url).is_none(); continue }
+            assert engine.first(engine.blocks, q, false).is_some() == any_rule(engine, q) { r => !r.exception && !r.options.important }
+            assert engine.first(engine.important, q, false).is_some() == any_rule(engine, q) { r => !r.exception && r.options.important }
+            assert engine.first(engine.exceptions, q, false).is_some() == any_rule(engine, q) { r => r.exception }
+            assert engine.first(engine.exceptions, q, true).is_some() == any_rule(engine, q) { r => r.exception && r.options.important }
+        }
+    }
+}
+
+test "nothing in a list or an address stops the program" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    for _ in 0..60 {
+        let engine = Engine.new()
+        let list = random_list(mut random)
+        let report = engine.add(list)
+        assert report.rules + report.hiding + report.skipped.len() <= std.text.count(list, "\n")
+        for _ in 0..4 {
+            let url = random_url(mut random)
+            let _ = engine.check(url, random_url(mut random), .Script)
+            let _ = Suffixes.common().site(url)
+        }
+    }
+}

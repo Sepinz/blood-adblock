@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 382" width="800" height="382" role="img" aria-labelledby="t"><title id="t">blood-adblock: trackers stop at the gate, everything else gets through</title>
+<style>
+.m{font:15px ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace} .n{font:800 46px -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif;letter-spacing:-1.6px}
+.r{animation:rule .4s ease-out backwards} .p{animation:run .7s ease-out backwards;transform-origin:480px 0}
+@keyframes rule{from{opacity:0;transform:translateX(-8px)}} @keyframes run{from{transform:scaleX(0)}}
+@media (prefers-reduced-motion:reduce){.r,.p{animation:none}}
+</style>
+<g transform="translate(-6 -12)"><path d="M29 14C29 14 6 41 6 57a23 23 0 0 0 46 0C52 41 29 14 29 14Z" fill="#b3122a"/><rect x="16" y="52" width="26" height="8" rx="2" fill="#ffffff"/></g>
+<text class="n" x="60" y="51" fill="#1f2328">blood-adblock</text>
+<text class="m" x="0" y="125" fill="#1f2328" textLength="207">news.example/story.html</text>
+<path d="M221 120H480" stroke="#d1d9e0" stroke-width="2"/>
+<g class="p" style="animation-delay:0.15s"><path d="M480 120H788" stroke="#1a7f37" stroke-width="2"/><path d="M781 114l7 6-7 6" fill="none" stroke="#1a7f37" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="m" x="0" y="163" fill="#59636e" textLength="252">script.hotjar.com/modules.js</text>
+<path d="M266 158H480" stroke="#d1d9e0" stroke-width="2"/>
+<g class="r" style="animation-delay:0.27s"><circle cx="467" cy="158" r="5" fill="#b3122a"/><text class="m" x="502" y="163" fill="#b3122a" textLength="225">||hotjar.com^$third-party</text></g>
+<text class="m" x="0" y="201" fill="#1f2328" textLength="198">news.example/photo.jpg</text>
+<path d="M212 196H480" stroke="#d1d9e0" stroke-width="2"/>
+<g class="p" style="animation-delay:0.39s"><path d="M480 196H788" stroke="#1a7f37" stroke-width="2"/><path d="M781 190l7 6-7 6" fill="none" stroke="#1a7f37" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="m" x="0" y="239" fill="#59636e" textLength="342">connect.facebook.net/en_US/fbevents.js</text>
+<path d="M356 234H480" stroke="#d1d9e0" stroke-width="2"/>
+<g class="r" style="animation-delay:0.51s"><circle cx="467" cy="234" r="5" fill="#b3122a"/><text class="m" x="502" y="239" fill="#b3122a" textLength="108">/fbevents.js</text></g>
+<text class="m" x="0" y="277" fill="#59636e" textLength="261">static.criteo.net/js/ld/ld.js</text>
+<path d="M275 272H480" stroke="#d1d9e0" stroke-width="2"/>
+<g class="r" style="animation-delay:0.63s"><circle cx="467" cy="272" r="5" fill="#b3122a"/><text class="m" x="502" y="277" fill="#b3122a" textLength="225">||criteo.net^$third-party</text></g>
+<text class="m" x="0" y="315" fill="#1f2328" textLength="234">cdn.jsdelivr.net/npm/vue@3</text>
+<path d="M248 310H480" stroke="#d1d9e0" stroke-width="2"/>
+<g class="p" style="animation-delay:0.75s"><path d="M480 310H788" stroke="#1a7f37" stroke-width="2"/><path d="M781 304l7 6-7 6" fill="none" stroke="#1a7f37" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="m" x="0" y="353" fill="#59636e" textLength="396">securepubads.g.doubleclick.net/tag/js/gpt.js</text>
+<path d="M410 348H480" stroke="#d1d9e0" stroke-width="2"/>
+<g class="r" style="animation-delay:0.87s"><circle cx="467" cy="348" r="5" fill="#b3122a"/><text class="m" x="502" y="353" fill="#b3122a" textLength="180">||g.doubleclick.net^</text></g>
+<path d="M480 92V111" stroke="#b3122a" stroke-width="6" stroke-linecap="round"/>
+<path d="M480 129V187" stroke="#b3122a" stroke-width="6" stroke-linecap="round"/>
+<path d="M480 205V301" stroke="#b3122a" stroke-width="6" stroke-linecap="round"/>
+<path d="M480 319V376" stroke="#b3122a" stroke-width="6" stroke-linecap="round"/></svg>

@@ -1,0 +1,78 @@
+/// Takes web addresses apart, as far as rules need.
+namespace adblock
+
+/// An address in lower case without its `#` part, and where its host name is.
+struct Address {
+    raw: str
+    text: str
+    host_from: u64
+    host_to: u64
+}
+
+/// The longest name that can be looked up. Nothing can be loaded from a longer one.
+const LONGEST_HOST: u64 = 253
+
+/// Reads an address as browsers write it. `None` if it names no host, as `data:` and `about:` ones do, or
+/// one too long to exist. A dot after the host is dropped: `ads.example.` is another way to write `ads.example`.
+fn Address.parse(url: str) -> Option<Address> {
+    let end = std.text.find(url, "#") ?? url.len()
+    let raw = url[..end].clone()
+    let bytes: [u8] = raw
+    let scheme = std.text.find(raw, "://") ?? return .None
+    if scheme == 0 { return .None }
+    for i in 0..scheme {
+        let b = bytes[i]
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return .None }
+    }
+    let from = scheme + 3
+    let to = from
+    while to < bytes.len() && !ends_authority(bytes[to]) {
+        if bytes[to] == '@' { from = to + 1 }
+        to += 1
+    }
+    let host_to = host_end(bytes, from, to)
+    if bytes[host_to - 1] == '.' {
+        raw = "${raw[..host_to - 1]}${raw[host_to..]}"
+        host_to -= 1
+    }
+    if host_to <= from || host_to - from > LONGEST_HOST { return .None }
+    let text = std.text.ascii_lower_str(raw)
+    .Some(Address { raw, text, host_from: from, host_to })
+}
+
+priv fn ends_authority(b: u8) -> bool { b == '/' || b == '?' || b == '\\' }
+
+/// Where the host ends in `bytes[from..to]`: before its port, if it has one.
+priv fn host_end(bytes: [u8], from: u64, to: u64) -> u64 {
+    for i in from..to {
+        if bytes[i] == '[' {
+            for j in i..to { if bytes[j] == ']' { return j + 1 } }
+            return to
+        }
+        if bytes[i] == ':' { return i }
+    }
+    to
+}
+
+fn Address.host(a: Address) -> str {
+    a.text[a.host_from..a.host_to].clone()
+}
+
+/// The page's address without the `blob:` that pages made by other pages have in front of theirs.
+fn Address.of_page(page: str) -> Option<Address> {
+    if page.starts_with("blob:") { return Address.parse(page[5..].clone()) }
+    Address.parse(page)
+}
+
+/// Whether `host` is `name` or something under it: `a.b.example` is under `b.example`.
+priv fn is_under(host: str, name: str) -> bool {
+    if !host.ends_with(name) { return false }
+    host.len() == name.len() || host.byte(host.len() - name.len() - 1) == '.'
+}
+
+/// A host name as addresses spell it: lower case, with other letters written as `xn--`.
+priv fn ascii_host(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if std.text.is_ascii(lower) { return lower }
+    std.url.domain_to_ascii(lower) ?? lower
+}

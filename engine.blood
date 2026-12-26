@@ -1,0 +1,156 @@
+/// Holds the rules and answers for requests.
+namespace adblock
+
+/// A line that was left out: its number from 1, its text and the reason.
+@derive(Eq, Show)
+pub struct Skipped { line: u64, text: str, why: str }
+
+/// What became of a list: how many rules it gave, how many lines are about hiding parts of a page,
+/// which this doesn't do, and which other lines were left out.
+pub struct Report { rules: u64, hiding: u64, skipped: Vec<Skipped> }
+
+/// The answer for a request, with the rules behind it as their lists have them. A host from a hosts file
+/// is given as the rule `||ads.example^`.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// No rule is about it.
+    Allowed
+    Blocked { rule: str }
+    /// `rule` would have blocked it, but `by` makes an exception.
+    Excepted { rule: str, by: str }
+}
+
+pub fn Verdict.is_blocked(v: Verdict) -> bool { v is .Blocked { rule: _ } }
+
+pub struct Engine {
+    priv suffixes: Suffixes
+    priv rules: Vec<Rule>
+    /// Rules that `badfilter` took away.
+    priv dead: Set<u32>
+    /// The forms of rules, as `Rule.same_as` gives them, that `badfilter` takes away.
+    priv bad: Set<str>
+    priv blocks: Index
+    priv important: Index
+    priv exceptions: Index
+}
+
+/// An engine that knows the most common public suffixes.
+pub fn Engine.new() -> Engine { Engine.with_suffixes(Suffixes.common()) }
+
+/// An engine that tells sites apart by `suffixes`, which matters for `third-party` rules.
+pub fn Engine.with_suffixes(move suffixes: Suffixes) -> Engine {
+    Engine {
+        suffixes, rules: [], dead: Set.new<u32>(), bad: Set.new<str>(),
+        blocks: Index.new(), important: Index.new(), exceptions: Index.new(),
+    }
+}
+
+/// How many rules are at work.
+pub fn Engine.len(e: Engine) -> u64 { e.rules.len() - e.dead.len() }
+
+/// Adds the rules of a filter list or a hosts file to those already there.
+pub fn Engine.add(mut e: Engine, list: str) -> Report {
+    let report = Report { rules: 0, hiding: 0, skipped: [] }
+    let had = e.rules.len()
+    let had_bad = e.bad.len()
+    let bytes: [u8] = list
+    let at = text_start(list)
+    let line: u64 = 0
+    let depth: u64 = 0
+    while at < bytes.len() {
+        let from = at
+        let to = std.bytes.next_line(bytes, mut at)
+        line += 1
+        let text = std.text.trim(list[from..to])
+        if text.starts_with("!#if") { depth += 1 } else if text.starts_with("!#endif") && depth > 0 { depth -= 1 }
+        e.add_line(mut report, line, text, depth > 0)
+    }
+    // A `badfilter` works on rules before and after it, in this list and in others.
+    if !e.bad.is_empty() { e.drop_bad(if e.bad.len() > had_bad { 0 } else { had }) }
+    report
+}
+
+/// Adds one line. A `conditional` one stands between `!#if` and `!#endif`, so only some blockers should use it.
+fn Engine.add_line(mut e: Engine, mut report: Report, line: u64, text: str, conditional: bool) {
+    match try Line.parse(text) {
+        .Ok(.Blank) => if text.starts_with("!#include") {
+            report.skipped.push(Skipped { line, text: text.clone(), why: "it names another list, which has to be added by itself" })
+        },
+        .Ok(_) if conditional => report.skipped.push(Skipped { line, text: text.clone(), why: "it's inside !#if, which isn't supported" }),
+        .Ok(.Hiding) => { report.hiding += 1 }
+        .Ok(.Hosts { names }) => for name in names {
+            e.add_rule(Rule.for_host(name))
+            report.rules += 1
+        },
+        .Ok(.Rule { rule }) => {
+            e.add_rule(move rule)
+            report.rules += 1
+        }
+        .Err(u) => report.skipped.push(Skipped { line, text: text.clone(), why: u.why.clone() }),
+    }
+}
+
+fn Engine.add_rule(mut e: Engine, move rule: Rule) {
+    if rule.options.bad { let _ = e.bad.insert(rule.same_as()); return }
+    let id = e.rules.len().to_u32()
+    if rule.exception {
+        e.exceptions.add(rule, id)
+    } else if rule.options.important {
+        e.important.add(rule, id)
+    } else {
+        e.blocks.add(rule, id)
+    }
+    e.rules.push(move rule)
+}
+
+/// Takes away the rules from number `from` on that a `badfilter` is about.
+fn Engine.drop_bad(mut e: Engine, from: u64) {
+    for i in from..e.rules.len() { if e.bad.contains(e.rules[i].same_as()) { let _ = e.dead.insert(i.to_u32()) } }
+}
+
+/// Decides about a request to `url` from the page at `page`, both as the browser itself writes them.
+/// `page` may be empty if there is none. When a page itself is being opened, it's the one with the link.
+/// A request that isn't to a host, such as `data:`, is allowed.
+pub fn Engine.check(e: Engine, url: str, page: str, kind: Kind) -> Verdict {
+    let .Some(q) = e.query(url, page, kind) else { return .Allowed }
+    if e.first(e.important, q, false) is .Some(hit) {
+        let .Some(other) = e.first(e.exceptions, q, true) else { return .Blocked { rule: e.rules[hit].text.clone() } }
+        return .Excepted { rule: e.rules[hit].text.clone(), by: e.rules[other].text.clone() }
+    }
+    let .Some(hit) = e.first(e.blocks, q, false) else { return .Allowed }
+    let rule = e.rules[hit].text.clone()
+    let found = e.first(e.exceptions, q, false)
+    if found.is_none() && kind != .Document { found = e.page_exception(page) }
+    match found {
+        .Some(other) => .Excepted { rule, by: e.rules[other].text.clone() },
+        .None => .Blocked { rule },
+    }
+}
+
+/// The exception for a whole page, such as `@@||news.example^$$document`.
+fn Engine.page_exception(e: Engine, page: str) -> Option<u32> {
+    let opened = if page.starts_with("blob:") { page[5..].clone() } else { page.clone() }
+    let .Some(q) = e.query(opened, opened, .Document) else { return .None }
+    e.first(e.exceptions, q, false)
+}
+
+fn Engine.query(e: Engine, url: str, page: str, kind: Kind) -> Option<Query> {
+    let .Some(address) = Address.parse(url) else { return .None }
+    let host = address.host()
+    let page_host = if Address.of_page(page) is .Some(p) { p.host() } else if kind == .Document { host.clone() } else { "" }
+    let host_site = site_start(e.suffixes, host)
+    let page_site = site_start(e.suffixes, page_host)
+    .Some(Query {
+        third_party: !page_host.is_empty() && host[host_site..] != page_host[page_site..],
+        page_suffix: suffix_start(e.suffixes, page_host),
+        host_suffix: suffix_start(e.suffixes, host),
+        kind: kind.bit(), address, host, page_host,
+    })
+}
+
+/// The first rule of `index` that is about `q`.
+fn Engine.first(e: Engine, index: Index, q: Query, only_important: bool) -> Option<u32> {
+    index.find(q) { id =>
+        e.rules[id].matches(q) && !e.dead.contains(id) && (!only_important || e.rules[id].options.important)
+    }
+}

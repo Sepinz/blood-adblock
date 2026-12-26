@@ -1,0 +1,9 @@
+/// `adblock`: decides which web requests to block, using the filter lists that ad blockers share.
+/// Pure Blood: no FFI and no capabilities.
+Package {
+    name: "adblock"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "regex", source: .Blood }]
+}
