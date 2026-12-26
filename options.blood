@@ -17,10 +17,10 @@ struct Options {
     cased: bool = false,
     /// Takes away the rule it's otherwise the same as.
     bad: bool = false,
-    /// The file served in place of what's blocked. Here it only tells rules apart.
-    stand_in: str = "",
-    /// Is only about hiding parts of a page.
-    hiding: bool = false,
+    /// For a rule that also blocks, only a stand-in.
+    change: Change = .Nothing,
+    /// Changes something without blocking.
+    only_changes: bool = false,
     pages: Vec<Site> = [],
     targets: Vec<Site> = [],
     spared: Vec<Site> = [],
@@ -29,42 +29,103 @@ struct Options {
 /// Where the options start in a rule: after the first `$` that only options follow.
 priv fn options_start(rule: str) -> Option<u64> {
     let at = std.text.find(rule, "$$") ?? return .None
-    loop {
-        if is_options(rule[at + 1..]) { return .Some(at + 1) }
+    let open_from = rule.len()
+    for _ in 0..MOST_MARKS {
+        if is_options(rule, at + 1, mut open_from) { return .Some(at + 1) }
         at = std.text.find_from(rule, "$$", at + 1) ?? return .None
+    }
+    .None
+}
+
+/// How many times to look for options in a rule. Real rules have a `$$` or two, and a line of nothing else would
+/// take forever.
+const MOST_MARKS: u64 = 50
+
+/// The first option after a `$` that rules use, if what follows can't be read as options. Without this, a rule with
+/// a mistake or something new in its options would look like one for a very odd address.
+fn broken_option(rule: str) -> Option<str> {
+    let at = std.text.find(rule, "$$") ?? return .None
+    for _ in 0..MOST_MARKS {
+        let from = if at + 1 < rule.len() && rule.byte(at + 1) == '~' { at + 2 } else { at + 1 }
+        let to = from
+        while to < rule.len() && (std.text.is_ascii_alnum(rule.byte(to)) || rule.byte(to) is '-' | '_') { to += 1 }
+        let name = std.text.ascii_lower_str(rule[from..to].clone())
+        if to < rule.len() && rule.byte(to) is '=' | ',' && is_known(name) { return .Some(name) }
+        at = std.text.find_from(rule, "$$", at + 1) ?? return .None
+    }
+    .None
+}
+
+/// Options that some blocker knows, besides those that `Options.parse` tells by other means.
+const OTHER_OPTIONS: [str; 32] = [
+    "important", "match-case", "badfilter", "domain", "from", "to", "denyallow", "redirect", "redirect-rule", "rewrite",
+    "removeparam", "queryprune", "csp", "empty", "mp4", "all", "replace", "header", "method", "permissions", "app", "cookie",
+    "jsonprune", "hls", "urltransform", "uritransform", "urlskip", "ipaddress", "removeheader", "reason", "stealth", "network",
+]
+
+priv fn is_known(name: str) -> bool {
+    Kind.named(name).is_some() || party_named(name).is_some() || page_part(name).is_some() || OTHER_OPTIONS.any { o => o == name }
+}
+
+/// Whether only options follow from `from` on. See `option_end` for `open_from`.
+priv fn is_options(bytes: [u8], from: u64, mut open_from: u64) -> bool {
+    let at = from
+    loop {
+        let to = option_end(bytes, at, mut open_from)
+        if at < to && bytes[at] == '~' { at += 1 }
+        let name_from = at
+        while at < to && bytes[at] != '=' {
+            if !std.text.is_ascii_alnum(bytes[at]) && bytes[at] != '-' && bytes[at] != '_' { return false }
+            at += 1
+        }
+        if at == name_from { return false }
+        if to == bytes.len() { return true }
+        at = to + 1
     }
 }
 
-priv fn is_options(text: str) -> bool {
-    let bytes: [u8] = text
-    let start = true
-    let value = false
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        if b == ',' {
-            if start { return false }
-            start = true
-            value = false
-        } else if value {
-            continue
-        } else if b == '~' && start && i + 1 < bytes.len() {
-            continue
-        } else if b == '=' && !start {
-            value = true
-        } else if std.text.is_ascii_alnum(b) || b == '-' || b == '_' {
-            start = false
-        } else {
-            return false
+/// Where the option that starts at `from` ends: at the next comma that isn't in a regular expression. A `/` from
+/// `open_from` on is known not to start one, since nothing closes it, and doesn't have to be looked into again.
+priv fn option_end(bytes: [u8], from: u64, mut open_from: u64) -> u64 {
+    let at = from
+    let in_value = false
+    while at < bytes.len() && bytes[at] != ',' {
+        let starts_part = bytes[at] == '=' && !in_value || bytes[at] == '|' && in_value
+        if bytes[at] == '=' { in_value = true }
+        at += 1
+        if !starts_part || at >= open_from { continue }
+        if at < bytes.len() && bytes[at] == '~' { at += 1 }
+        if at < bytes.len() && bytes[at] == '/' {
+            if regex_end(bytes, at) is .Some(end) { at = end } else { open_from = at }
         }
     }
-    !start
+    at
+}
+
+/// Where the regular expression that starts with the `/` at `from` ends, if something can follow it there.
+priv fn regex_end(bytes: [u8], from: u64) -> Option<u64> {
+    let i = from + 1
+    while i < bytes.len() {
+        if bytes[i] == '\\' { i += 2; continue }
+        if bytes[i] == '/' {
+            let to = if i + 1 < bytes.len() && bytes[i + 1] == 'i' { i + 2 } else { i + 1 }
+            if to == bytes.len() || bytes[to] == ',' || bytes[to] == '|' { return .Some(to) }
+        }
+        i += 1
+    }
+    .None
 }
 
 fn Options.parse(text: str, exception: bool) -> Options fails { Unsupported } {
     let o = Options {}
     let wanted: u32 = 0
     let unwanted: u32 = 0
-    for part in text.split(",") {
+    let next: u64 = 0
+    let open_from = text.len()
+    while next <= text.len() {
+        let end = option_end(text, next, mut open_from)
+        let part = text[next..end].clone()
+        next = end + 1
         let (name, value) = split_value(part)
         let not = name.starts_with("~")
         let bare = if not { name[1..].clone() } else { name.clone() }
@@ -72,8 +133,10 @@ fn Options.parse(text: str, exception: bool) -> Options fails { Unsupported } {
             if not { unwanted = unwanted | kind.bit() } else { wanted = wanted | kind.bit() }
         } else if party_named(name) is .Some(party) && value.is_none() {
             o.party = party
+        } else if exception && value.is_none() && page_part(name) is .Some(part) {
+            wanted = wanted | part
         } else if value is .Some(v) {
-            read_value(mut o, name, v)?
+            read_value(mut o, name, v, exception)?
         } else if name == "all" {
             wanted = wanted | ALL_KINDS
         } else {
@@ -82,8 +145,7 @@ fn Options.parse(text: str, exception: bool) -> Options fails { Unsupported } {
     }
     // `$~script` and `$~document` start from what rules cover by themselves.
     if wanted != 0 { o.kinds = wanted }
-    o.kinds = o.kinds & (ALL_KINDS ^ unwanted)
-    if wanted != 0 { o.hiding = false }
+    o.kinds = o.kinds & ((ALL_KINDS | GENERAL_HIDING | SITE_HIDING) ^ unwanted)
     if o.kinds == 0 { fail Unsupported { why: "its options leave no kind of request" } }
     o
 }
@@ -106,28 +168,83 @@ priv fn read_flag(mut o: Options, name: str, exception: bool) fails { Unsupporte
         "important" => { o.important = true }
         "match-case" => { o.cased = true }
         "badfilter" => { o.bad = true }
-        "elemhide" | "ehide" | "generichide" | "ghide" | "specifichide" | "shide" => { o.hiding = true }
-        // In an exception this only turns off other `csp` rules, and there are none here.
-        "csp" => { if !exception { fail unknown(name) }; o.hiding = true }
         // Old names for blocking with an empty stand-in.
-        "empty" => {}
-        "mp4" => {}
+        "empty" => { o.set_change(.StandIn { name: "empty" })? }
+        "mp4" => {
+            o.set_change(.StandIn { name: "noopmp4-1s" })?
+            o.kinds = Kind.Media.bit()
+        }
+        "removeparam" | "queryprune" => { o.changes_only(.Clean { params: Params.parse("")? }, CLEANED_KINDS)? }
+        "csp" | "redirect-rule" => {
+            if !exception { fail Unsupported { why: "the option '$name' has no value" } }
+            if name == "csp" { o.changes_only(.Policy { text: "" }, PAGE_KINDS)? } else { o.changes_only(.StandIn { name: "" }, o.kinds)? }
+        }
         _ => { if !is_filler(name) { fail unknown(name) } }
     }
 }
 
-priv fn read_value(mut o: Options, name: str, value: str) fails { Unsupported } {
+fn Options.set_change(mut o: Options, move change: Change) fails { Unsupported } {
+    if !o.change.is_nothing() { fail Unsupported { why: "it makes more than one change" } }
+    o.change = change
+}
+
+/// Makes a rule one that only changes requests, which covers `kinds` if it names none.
+fn Options.changes_only(mut o: Options, move change: Change, kinds: u32) fails { Unsupported } {
+    o.set_change(change)?
+    o.only_changes = true
+    o.kinds = kinds
+}
+
+/// What an exception with a name such as `elemhide` switches off on a page.
+priv fn page_part(name: str) -> Option<u32> {
     match name {
-        "domain" | "from" => { o.pages = sites(value)? }
-        "to" => { o.targets = sites(value)? }
-        "denyallow" => { o.spared = sites(value)? }
-        // The request is blocked and a stand-in file is served. Here it's just blocked.
-        "redirect" | "rewrite" => { o.stand_in = value.clone() }
+        "elemhide" | "ehide" => .Some(GENERAL_HIDING | SITE_HIDING),
+        "generichide" | "ghide" => .Some(GENERAL_HIDING),
+        "specifichide" | "shide" => .Some(SITE_HIDING),
+        _ => .None,
+    }
+}
+
+priv fn read_value(mut o: Options, name: str, value: str, exception: bool) fails { Unsupported } {
+    match name {
+        "domain" | "from" => { o.pages = sites(value, "|")? }
+        "to" => { o.targets = sites(value, "|")? }
+        "denyallow" => { o.spared = sites(value, "|")? }
+        // An exception with this lets the request through, stand-in and all.
+        "redirect" | "rewrite" => { o.set_change(.StandIn { name: file_name(value.strip_prefix("abp-resource:") ?? value.clone())? })? }
+        "redirect-rule" => { o.changes_only(.StandIn { name: file_name(value)? }, o.kinds)? }
+        "removeparam" | "queryprune" => { o.changes_only(.Clean { params: Params.parse(value)? }, CLEANED_KINDS)? }
+        "csp" => {
+            if !exception && !is_policy(value) { fail Unsupported { why: "its policy is empty or would report to someone" } }
+            o.changes_only(.Policy { text: value.clone() }, PAGE_KINDS)?
+        }
         _ => fail unknown(name),
     }
 }
 
 priv fn unknown(name: str) -> Unsupported { Unsupported { why: "the option '$name' isn't supported" } }
+
+/// The name of a stand-in, which may say how it ranks after a `:`. A browser may look for a file by this name, so
+/// it can't lead out of a folder or to another site.
+priv fn file_name(value: str) -> str fails { Unsupported } {
+    let (name, _) = ranked(value)
+    let is_fine = !name.contains("..")
+    for part in name.split("/") { if part.is_empty() || part == "." { is_fine = false } }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' && b != '/' { is_fine = false }
+    }
+    if !is_fine { fail Unsupported { why: "'$value' can't be the name of a stand-in" } }
+    value.clone()
+}
+
+/// Whether a policy says something and tells nobody about the pages it's on.
+priv fn is_policy(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("report-uri") || lower.contains("report-to") { return false }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) >= 127 { return false } }
+    !std.text.trim(text).is_empty()
+}
 
 /// Whether `name` is `_` or a row of them, which rules use as spacing.
 priv fn is_filler(name: str) -> bool {
@@ -135,10 +252,10 @@ priv fn is_filler(name: str) -> bool {
     !name.is_empty()
 }
 
-/// Reads hosts with `|` between them, such as `a.example|~b.a.example|google.*`.
-priv fn sites(value: str) -> Vec<Site> fails { Unsupported } {
+/// Reads hosts with `mark` between them, such as `a.example|~b.a.example|google.*`.
+priv fn sites(value: str, mark: str) -> Vec<Site> fails { Unsupported } {
     let list: Vec<Site> = []
-    for part in value.split("|") {
+    for part in value.split(mark) {
         let not = part.starts_with("~")
         let name = if not { part[1..].clone() } else { part.clone() }
         let every_ending = name.ends_with(".*")
@@ -146,7 +263,19 @@ priv fn sites(value: str) -> Vec<Site> fails { Unsupported } {
         if name.is_empty() || !is_name(name) { fail Unsupported { why: "'$part' isn't a site" } }
         list.push(Site { name: host_name(name), not, every_ending })
     }
-    list
+    if list.len() > 16 { each_once(list) } else { list }
+}
+
+/// `list` without the sites that it names again further on. Every one costs time for each request.
+priv fn each_once(list: Vec<Site>) -> Vec<Site> {
+    let seen = Set.new<str>()
+    let kept: Vec<Site> = []
+    for i in 0..list.len() {
+        let s: view Site = list[list.len() - 1 - i]
+        if seen.insert("${s.not} ${s.every_ending} ${s.name}") { kept.push(s.to_owned()) }
+    }
+    kept.reverse()
+    kept
 }
 
 /// A host name from a list, spelled as addresses spell it and without a dot at the end.

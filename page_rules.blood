@@ -1,0 +1,176 @@
+/// Finds the hiding rules for a page.
+namespace adblock
+
+/// What to do with a page.
+pub struct PageRules {
+    /// CSS that hides things. It belongs in the page before anything is drawn.
+    css: str
+    /// Whether there may be more to hide by class or id. If so, ask `Engine.css_for` about those the page has.
+    general: bool
+    /// Selectors that CSS doesn't know, such as `.box:has-text(Advertisement)`. Hiding what they find takes a script.
+    procedural: Vec<str>
+    /// Scripts to run in the page before its own.
+    scripts: Vec<Script>
+}
+
+struct HidingRules {
+    rules: Vec<HidingRule>
+    /// Rules by a site they name, such as `news.example` or `news.*`.
+    by_site: Map<str, Vec<u32>>
+    /// Rules for every site by the class or id they need, such as `.ad` or `#ad`.
+    by_name: Map<str, Vec<u32>>
+    /// Other rules for every site.
+    everywhere: Vec<u32>
+    /// The sites of exceptions by what they take away.
+    exceptions: Map<str, Vec<Vec<Site>>>
+}
+
+fn HidingRules.new() -> HidingRules {
+    HidingRules { rules: [], by_site: Map.new<str, Vec<u32>>(), by_name: Map.new<str, Vec<u32>>(), everywhere: [], exceptions: Map.new<str, Vec<Vec<Site>>>() }
+}
+
+fn HidingRules.add(mut h: HidingRules, move rule: HidingRule) {
+    if rule.exception {
+        let known = h.exceptions.remove(rule.form) ?? []
+        known.push(rule.pages.clone())
+        h.exceptions.insert(rule.form.clone(), known)
+        return
+    }
+    let id = h.rules.len().to_u32()
+    let named = false
+    for s in rule.pages {
+        if s.not { continue }
+        named = true
+        add_under(mut h.by_site, if s.every_ending { "${s.name}.*" } else { s.name.clone() }, id)
+    }
+    if !named {
+        if rule.effect is .Css { selector, .. } && needed_name(selector) is .Some(name) { add_under(mut h.by_name, name, id) } else { h.everywhere.push(id) }
+    }
+    h.rules.push(move rule)
+}
+
+priv fn add_under(mut map: Map<str, Vec<u32>>, key: str, id: u32) {
+    let ids = map.remove(key) ?? []
+    ids.push(id)
+    map.insert(key.clone(), ids)
+}
+
+/// The class or id that a page must have for a selector to find anything: the one it starts with. `None` if
+/// it starts with something else, if it's a list of selectors, or if it spells the name with a `\`.
+priv fn needed_name(selector: str) -> Option<str> {
+    if !(selector.byte(0) is '.' | '#') || selector.contains(",") || selector.contains("\\") { return .None }
+    let to: u64 = 1
+    while to < selector.len() && is_name_part(selector.byte(to)) { to += 1 }
+    if to > 1 { .Some(selector[..to].clone()) } else { .None }
+}
+
+priv fn is_name_part(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b >= 128 }
+
+/// The rules of `ids` that work on the page that `q` is about.
+fn HidingRules.on_page(h: HidingRules, ids: Vec<u32>, q: Query) -> Vec<u32> {
+    // Many rules can be about the same thing, so what the exceptions say about it is only looked up once.
+    let known = Map.new<str, bool>()
+    let found: Vec<u32> = []
+    for id in ids {
+        if !covers(h.rules[id].pages, q.page_host, q.page_suffix) { continue }
+        let form: view str = h.rules[id].form
+        let is_excepted = known.lookup(form) ?? h.is_excepted(form, q)
+        known.insert(form.to_owned(), is_excepted)
+        if !is_excepted { found.push(id) }
+    }
+    found
+}
+
+fn HidingRules.is_excepted(h: HidingRules, form: str, q: Query) -> bool {
+    let .Some(lists) = h.exceptions.get_view(form) else { return false }
+    lists.any { pages => covers(pages, q.page_host, q.page_suffix) }
+}
+
+/// The rules that name the page's site, in the order they were added.
+fn HidingRules.for_site(h: HidingRules, q: Query) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let at: Option<u64> = .Some(0)
+    while at is .Some(from) {
+        push_under(mut found, h.by_site, q.page_host[from..].clone())
+        if from < q.page_suffix { push_under(mut found, h.by_site, "${q.page_host[from..q.page_suffix]}*") }
+        at = next_label(q.page_host, from)
+    }
+    in_order(found)
+}
+
+/// Adds what `map` has under `key` to `found`.
+priv fn push_under(mut found: Vec<u32>, map: Map<str, Vec<u32>>, key: str) {
+    let .Some(ids) = map.get_view(key) else { return }
+    for i in 0..ids.len() { found.push(ids[i]) }
+}
+
+/// `ids` from low to high, each once.
+priv fn in_order(ids: Vec<u32>) -> Vec<u32> {
+    let sorted = ids.clone()
+    sorted.sort()
+    let once: Vec<u32> = []
+    for id in sorted { if once.is_empty() || once[once.len() - 1] != id { once.push(id) } }
+    once
+}
+
+fn PageRules.none() -> PageRules { PageRules { css: "", general: false, procedural: [], scripts: [] } }
+
+fn PageRules.add(mut p: PageRules, effect: Effect) {
+    match effect {
+        .Css { selector, style } => push_css(mut p.css, selector, style),
+        .Procedural { selector } => p.procedural.push(selector.clone()),
+        .Run { script } => p.scripts.push(script.clone()),
+    }
+}
+
+/// Each selector gets a rule of its own, as one that a browser doesn't know would take others down with it.
+priv fn push_css(mut css: str, selector: str, style: str) {
+    css.push(selector)
+    css.push("{")
+    css.push(style)
+    css.push("}\n")
+}
+
+/// What to hide, and which scripts to run, on the page at `page`. A frame is a page of its own.
+pub fn Engine.page_rules(e: Engine, page: str) -> PageRules {
+    let .Some(q) = e.page_query(page) else { return PageRules.none() }
+    let general = !e.is_off(q, GENERAL_HIDING)
+    let special = !e.is_off(q, SITE_HIDING)
+    let found = PageRules { general, ..PageRules.none() }
+    if general { for id in e.hiding.on_page(e.hiding.everywhere, q) { found.add(e.hiding.rules[id].effect) } }
+    let no_scripts = e.hiding.is_excepted("+js()", q)
+    for id in e.hiding.on_page(e.hiding.for_site(q), q) {
+        let effect: view Effect = e.hiding.rules[id].effect
+        let wanted = if effect is .Run { script: _ } { !no_scripts } else { special }
+        if wanted { found.add(effect) }
+    }
+    found
+}
+
+/// CSS that hides more on the page at `page`, going by classes and ids that things on it have. Ask again
+/// about new ones when the page changes.
+pub fn Engine.css_for(e: Engine, page: str, classes: [str], ids: [str]) -> str {
+    let css = ""
+    let .Some(q) = e.page_query(page) else { return css }
+    if e.is_off(q, GENERAL_HIDING) { return css }
+    let found: Vec<u32> = []
+    // Pages use the same classes again and again.
+    let asked = Set.new<str>()
+    for name in classes { if asked.insert(".$name") { push_under(mut found, e.hiding.by_name, ".$name") } }
+    for name in ids { if asked.insert("#$name") { push_under(mut found, e.hiding.by_name, "#$name") } }
+    for id in e.hiding.on_page(in_order(found), q) {
+        if e.hiding.rules[id].effect is .Css { selector, style } { push_css(mut css, selector, style) }
+    }
+    css
+}
+
+/// A query about the page at `page` itself. `None` if it isn't on a site or an exception covers all of it.
+fn Engine.page_query(e: Engine, page: str) -> Option<Query> {
+    if e.page_exception(page).is_some() { return .None }
+    e.query(opened(page), opened(page), .Document)
+}
+
+/// Whether an exception for the page switches off `part` of its rules.
+fn Engine.is_off(e: Engine, page: Query, part: u32) -> bool {
+    e.first(e.exceptions, Query { kind: part, ..page.clone() }, false).is_some()
+}

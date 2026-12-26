@@ -12,8 +12,8 @@ struct Rule {
 enum Line {
     /// A comment, a heading or nothing.
     Blank
-    /// About hiding parts of a page, which is not a matter of requests.
-    Hiding
+    /// About what a page shows.
+    Hiding { rule: HidingRule }
     /// Hosts from a hosts file.
     Hosts { names: Vec<str> }
     Rule { rule: Rule }
@@ -36,23 +36,9 @@ fn Line.parse(line: str) -> Line fails { Unsupported } {
     if text.is_empty() || text.starts_with("!") || text.starts_with("[Adblock") || text.starts_with("[uBlock") { return .Blank }
     if is_comment(text) { return .Blank }
     if hosts_line(text) is .Some(names) { return .Hosts { names } }
-    if is_hiding(text) { return .Hiding }
+    if hiding_mark(text) is .Some((from, to)) { return .Hiding { rule: HidingRule.parse(text, from, to)? } }
     if text.starts_with("#") { return .Blank }
-    let rule = Rule.parse(text)?
-    if rule.options.hiding { return .Hiding }
-    .Rule { rule }
-}
-
-/// Whether a line has one of the marks for hiding: `##`, `#@#`, `#?#`, `#$$#`, `#%#` and mixes of them.
-priv fn is_hiding(text: str) -> bool {
-    let bytes: [u8] = text
-    for i in 0..bytes.len() {
-        if bytes[i] != '#' { continue }
-        let j = i + 1
-        while j < bytes.len() && j < i + 4 && (bytes[j] == '@' || bytes[j] == '?' || bytes[j] == '$' || bytes[j] == '%') { j += 1 }
-        if j < bytes.len() && bytes[j] == '#' { return true }
-    }
-    false
+    .Rule { rule: Rule.parse(text)? }
 }
 
 /// Whether a line of a hosts file is a comment such as `# text` or `#####`.
@@ -86,25 +72,36 @@ fn Rule.parse(text: str) -> Rule fails { Unsupported } {
     if options_start(text) is .Some(at) && at > from {
         options = Options.parse(text[at..].clone(), exception)?
         to = at - 1
+    } else if broken_option(text) is .Some(name) {
+        fail Unsupported { why: "what follows its option '$name' can't be read" }
     }
     let body = text[from..to].clone()
     if !is_regex(body) {
         if body.contains(" ") || body.contains("\t") { fail Unsupported { why: "it has a space in it, and addresses never do" } }
         if body.contains("$$$$") { fail Unsupported { why: "it changes pages, which isn't supported" } }
     }
-    let pattern = Pattern.parse(body, options.cased) catch {
-        regex.Refused { why, .. } => fail Unsupported { why: "its regular expression can't be read: $why" }
-    }
+    let pattern = Pattern.parse(body, options.cased)?
     let rule = Rule { text: text.clone(), exception, pattern, options }
     if rule.is_everything() { fail Unsupported { why: "it covers every request" } }
     rule
 }
 
-/// Whether a rule has nothing that limits it. Such a rule is most likely a mistake, and would block the whole web.
+/// Whether a rule has nothing that limits it. Such a rule is most likely a mistake, and would block the whole web
+/// or switch the blocker off.
 fn Rule.is_everything(r: Rule) -> bool {
-    r.pattern.is_everything() && r.options.kinds == LOADED_KINDS && r.options.party == .Any && !r.options.bad
-        && r.options.pages.is_empty() && r.options.targets.is_empty()
+    let o: view Options = r.options
+    if o.bad || o.party != .Any || names_some(o.pages) || names_some(o.targets) { return false }
+    // Small changes may well be made everywhere, but not one that takes off all parameters.
+    let is_broad = if o.only_changes { !r.exception && o.change is .Clean { params } && params.is_everything() }
+        else { o.kinds & LOADED_KINDS == LOADED_KINDS || o.kinds & Kind.Document.bit() != 0 }
+    is_broad && r.pattern.is_everything()
 }
+
+/// Whether a list of sites says where a rule works, and not only where it doesn't.
+fn names_some(list: Vec<Site>) -> bool { list.any { s => !s.not } }
+
+/// How much of `LARGEST_REGEXES` the rule takes.
+fn Rule.size(r: Rule) -> u64 { r.pattern.size() + r.options.change.size() }
 
 fn Rule.for_host(name: str) -> Rule {
     Rule { text: "||$name^", exception: false, pattern: .Host { name: name.clone() }, options: Options {} }
@@ -114,9 +111,11 @@ fn Rule.for_host(name: str) -> Rule {
 fn Rule.same_as(r: Rule) -> str {
     let o: view Options = r.options
     let to = if options_start(r.text) is .Some(at) { at - 1 } else { r.text.len() }
-    let pattern = if o.cased { r.text[..to].clone() } else { std.text.ascii_lower_str(r.text[..to].clone()) }
+    // In a regular expression a capital can mean something else: `\D` is all that `\d` isn't.
+    let is_exact = o.cased || r.pattern is .Regex { finder: _ }
+    let pattern = if is_exact { r.text[..to].clone() } else { std.text.ascii_lower_str(r.text[..to].clone()) }
     let party: u32 = match o.party { .Any => 0, .Third => 1, .First => 2 }
-    "$pattern ${o.kinds} $party ${o.important} ${o.cased} ${sites_form(o.pages)} ${sites_form(o.targets)} ${sites_form(o.spared)} ${o.stand_in}"
+    "$pattern ${o.kinds} $party ${o.important} ${o.cased} ${sites_form(o.pages)} ${sites_form(o.targets)} ${sites_form(o.spared)} ${o.only_changes} ${o.change.form()}"
 }
 
 /// The sites in a list in a fixed order.
@@ -127,12 +126,13 @@ priv fn sites_form(list: Vec<Site>) -> str {
     std.text.join(names, "|")
 }
 
-fn Rule.matches(r: Rule, q: Query) -> bool {
+/// Whether the rule is about the request `q`. See `Pattern.matches` for `left` and `unsure`.
+fn Rule.matches(r: Rule, q: Query, mut left: u64, unsure: bool) -> bool {
     let o: view Options = r.options
     if o.kinds & q.kind == 0 { return false }
     if o.party == .Third && !q.third_party || o.party == .First && q.third_party { return false }
     if !o.spared.is_empty() && covers(o.spared, q.host, q.host_suffix) { return false }
-    covers(o.pages, q.page_host, q.page_suffix) && covers(o.targets, q.host, q.host_suffix) && r.pattern.matches(q.address, !r.exception)
+    covers(o.pages, q.page_host, q.page_suffix) && covers(o.targets, q.host, q.host_suffix) && r.pattern.matches(q.address, mut left, unsure)
 }
 
 /// Whether a list of sites includes `host`. The longest name that fits decides. If none does, a list

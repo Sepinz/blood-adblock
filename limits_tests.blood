@@ -1,0 +1,95 @@
+/// Lists and pages that try to take up all the time or memory there is.
+namespace adblock.tests
+
+const LONG: str = "https://shop.example/?id=12345&session=9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f&utm_source=news"
+
+test "a regular expression that unfolds into a huge one is left out" {
+    for bad in ["((\\w?){1000}){500}[^\\w=]", "(\\w{1,1000}|a){1,1000}[^a]", "a{1000}{1000}", "(a{ 1000}){1000}", "((((((a{9}){9}){9}){9}){9}){9}){9}"] {
+        let engine = adblock.Engine.new()
+        assert engine.add("$$removeparam=/$bad/\n/$bad/\n@@/$bad/$$document").skipped.len() == 3
+    }
+    let engine = adblock.Engine.new()
+    assert engine.add("/^https?:\\/\\/[0-9a-z]{8,63}\\.(com|net)\\/[a-z]{1,200}$$/$$script\n$$removeparam=/^(ab{2,40}){1,20}=/").skipped.is_empty()
+}
+
+test "many big regular expressions don't fill the memory" {
+    let list = ""
+    for i in 0..3_000 { list.push("$$removeparam=/(\\w{0,99}){${i % 30 + 10}}[^\\w=]$i/\n/(\\w{0,99}){${i % 30 + 10}}[^\\w=]$i/$$script\n") }
+    let engine = adblock.Engine.new()
+    let report = engine.add(list)
+    assert report.skipped.len() > 5_000
+    let _ = engine.clean(LONG, "", .Document)
+    let _ = engine.check(LONG, "https://news.example/", .Script)
+}
+
+test "exceptions that are hard to work out don't hold a request up" {
+    let list = "||shop.example^\n"
+    for i in 0..1_000 { list.push("@@/^https.*(\\w+)+(\\w+)+$i!/\n@@/^https(?!q).*(\\w+)+(\\w+)+$i!/\n@@/^https(?!q).*(\\w+)+(\\w+)+$i!/$$document\n") }
+    let engine = with(list)
+    assert engine.check(LONG, "https://news.example/", .Script).is_blocked()
+    let _ = engine.page_rules(LONG)
+    let _ = engine.clean(LONG, "", .Document)
+}
+
+test "options that never close a regular expression are read in time" {
+    let engine = adblock.Engine.new()
+    let _ = engine.add("||x$$${"a=/x,".repeat(100_000)}a\n||x${"$$a=".repeat(50)}${"/x,a=".repeat(12_000)},,\n||x$$${"a=/x,".repeat(12_000)}a")
+    assert engine.len() <= 1
+}
+
+test "a line longer than any rule needs is left out" {
+    let engine = adblock.Engine.new()
+    let report = engine.add("||a.example/${"a".repeat(200_000)}\n||b.example^")
+    assert report.skipped.map { s => s.line } == [1]
+    assert report.skipped[0].text.len() < 200
+    assert engine.len() == 1
+}
+
+test "a site named over and over counts once" {
+    let engine = with("/zzz[0-9]/$$domain=${"a.example|".repeat(4_000)}a.example\n".repeat(20))
+    for i in 0..50 { assert !engine.check("https://x.example/$i", "https://a.example/", .Script).is_blocked() }
+    let many = "a.example|".repeat(30)
+    assert blocks_as("||x.example^$$domain=${many}~a.example", "https://x.example/", "https://a.example/", .Script) == false
+    assert blocks_as("||x.example^$$domain=~a.example|${many}a.example", "https://x.example/", "https://a.example/", .Script)
+}
+
+test "classes named over and over count once" {
+    let list = ""
+    for i in 0..30_000 { list.push("##.ad > a$i\n") }
+    let names: Vec<str> = []
+    for _ in 0..3_000 { names.push("ad") }
+    let css = with(list).css_for("https://news.example/", names, names)
+    assert css.len() < 30_000 * 60
+}
+
+test "patterns and addresses can't team up to take long" {
+    let address = "https://shop.example/${"a".repeat(400_000)}"
+    let list = "@@${"a".repeat(30_000)}b*\n"
+    for i in 0..30_000 { list.push("@@x$i*y\n") }
+    let engine = with("||shop.example^\n$list")
+    assert engine.check(address, "https://news.example/", .Script).is_blocked()
+}
+
+test "many changes and many exceptions are told apart in time" {
+    let list = ""
+    for i in 0..30_000 { list.push("$$removeparam=a$i\n@@$$removeparam=b$i\n@@$$removeparam=a${i * 2}\n") }
+    let engine = with(list)
+    assert engine.clean("https://x.example/?a1=1&a2=2&b1=3", "", .Document) == .Some("https://x.example/?a2=2&b1=3")
+}
+
+test "a long address is still judged by ordinary rules" {
+    let engine = with("||ads.example^\n/banner/*/ad.\n/track[0-9]+x/\n&utm=*&z=")
+    let long = "a/".repeat(200_000)
+    assert !engine.check("https://shop.example/$long", "https://news.example/", .Script).is_blocked()
+    assert engine.check("https://shop.example/${long}banner/1/ad.js", "https://news.example/", .Script).is_blocked()
+    assert engine.check("https://shop.example/${long}track12x", "https://news.example/", .Script).is_blocked()
+}
+
+test "the size of a regular expression counts what it unfolds into" {
+    let sizes: [(str, u64); 12] = [
+        ("", 0), ("abc", 3), ("a{3}", 4), ("a{2,5}b", 7), ("a{3,}", 4), ("[^]a-z\\]{9}]{2}x", 4), ("\\{3}", 3), ("a{b}", 4),
+        ("(ab){10}", 33), ("((a{10}){10}){10}", 1463), ("(ab", 2), ("a|b*c+d?", 4),
+    ]
+    for (source, size) in sizes { assert adblock.unfolded_size(source) == size }
+    assert adblock.unfolded_size("(((a{65535}){65535}){65535}){18446744073709551616}") == 1_000_000
+}

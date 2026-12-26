@@ -1,0 +1,196 @@
+/// What to hide, and which scripts to run, on which pages.
+namespace adblock.tests
+
+priv fn with(list: str) -> adblock.Engine {
+    let engine = adblock.Engine.new()
+    let _ = engine.add(list)
+    engine
+}
+
+/// The selectors that `list` hides on `page`, without asking about classes and ids.
+priv fn hides(list: str, page: str) -> str { selectors(with(list).page_rules(page).css) }
+
+/// The selectors that `list` hides on `PAGE` when it has these classes and ids.
+priv fn finds(list: str, page: str, classes: [str], ids: [str]) -> str { selectors(with(list).css_for(page, classes, ids)) }
+
+priv fn selectors(css: str) -> str { css.replace("{display:none!important}\n", ";") }
+
+test "a rule for a site hides things there and under it" {
+    let list = "news.example##.ad"
+    assert hides(list, PAGE) == ".ad;"
+    assert hides(list, "https://www.news.example/") == ".ad;"
+    assert hides(list, "https://other.example/") == ""
+    assert hides(list, "https://badnews.example/") == ""
+    assert hides("a.example,news.example##div > .ad", PAGE) == "div > .ad;"
+    assert hides("news.*##.ad", "https://www.news.co.uk/") == ".ad;"
+    assert hides("news.*##.ad", "https://news.evil.org/") == ""
+    assert hides("example,~news.example##.ad", PAGE) == ""
+    assert hides("example,~news.example##.ad", "https://a.example/") == ".ad;"
+    assert hides("news.example,example##.ad", PAGE) == ".ad;"
+}
+
+test "rules for every site wait until the page has the class or id" {
+    let list = "##.ad\n###top\n##.ad > b\n##.ad, .x\n##div[id^=\"ad\"]\n~news.example##.box"
+    assert hides(list, PAGE) == ".ad, .x;div[id^=\"ad\"];"
+    assert finds(list, PAGE, ["ad", "box"], ["none"]) == ".ad;.ad > b;"
+    assert finds(list, PAGE, [], ["top", "ad"]) == "#top;"
+    assert finds(list, "https://a.example/", ["box", "box"], []) == ".box;"
+    assert with(list).page_rules(PAGE).general
+    assert finds("*##.ad", PAGE, ["ad"], []) == ".ad;"
+    assert finds("a##.ad", PAGE, ["ad"], []) == ""
+    assert finds("##.a_b-c > i", PAGE, ["a_b-c"], []) == ".a_b-c > i;"
+    assert finds("##.ad\\:x", PAGE, ["ad"], []) == ""
+    assert hides("##.ad\\:x", PAGE) == ".ad\\:x;"
+}
+
+test "an exception shows a thing again" {
+    assert hides("news.example##.ad\nnews.example#@#.ad", PAGE) == ""
+    assert hides("news.example##.ad\n#@#.ad", PAGE) == ""
+    assert hides("news.example##.ad\nother.example#@#.ad", PAGE) == ".ad;"
+    assert finds("##.ad\nnews.example#@#.ad", PAGE, ["ad"], []) == ""
+    assert finds("##.ad\nnews.example#@#.ad", "https://a.example/", ["ad"], []) == ".ad;"
+    assert finds("##.ad\n~news.example#@#.ad", PAGE, ["ad"], []) == ".ad;"
+}
+
+test "a list can switch hiding off for a page" {
+    let list = "news.example##.a\n##.b\n##div[c]\n"
+    assert hides(list, PAGE) == "div[c];.a;"
+    assert hides("$list@@||news.example^$$generichide", PAGE) == ".a;"
+    assert hides("$list@@||news.example^$$ghide", PAGE) == ".a;"
+    assert !with("$list@@||news.example^$$ghide").page_rules(PAGE).general
+    assert finds("$list@@||news.example^$$ghide", PAGE, ["b"], []) == ""
+    assert hides("$list@@||news.example^$$specifichide", PAGE) == "div[c];"
+    assert hides("$list@@||news.example^$$elemhide", PAGE) == ""
+    assert hides("$list@@||news.example^$$document", PAGE) == ""
+    assert finds("$list@@||news.example^$$document", PAGE, ["b"], []) == ""
+    assert hides("$list@@||news.example/x$$elemhide", PAGE) == "div[c];.a;"
+    // Such a rule says nothing about requests, unless it also names a kind.
+    assert blocks("||ads.example^\n@@||ads.example^$$generichide", "https://ads.example/")
+    assert !blocks("||ads.example^\n@@||ads.example^$$generichide,script", "https://ads.example/")
+}
+
+test "a rule can restyle or remove a thing" {
+    assert with("news.example##.a:style(margin-top: 0 !important)").page_rules(PAGE).css == ".a{margin-top: 0 !important}\n"
+    assert with("news.example#$$#.a { height: 1px; }").page_rules(PAGE).css == ".a{height: 1px;}\n"
+    assert with("news.example##.a {top:0;}").page_rules(PAGE).css == ".a{top:0;}\n"
+    assert with("news.example##.a {background-image:none;}").page_rules(PAGE).css == ".a{background-image:none;}\n"
+    assert hides("news.example##.a {remove:true;}", PAGE) == ".a;"
+    assert hides("news.example##.a:remove()", PAGE) == ".a;"
+    assert hides("news.example#$$#.a { remove: true; }", PAGE) == ".a;"
+    assert hides("news.example##.a:style(top: 0)\nnews.example#@#.a:style(top: 0)", PAGE) == ""
+}
+
+test "selectors that CSS doesn't know are handed over by themselves" {
+    let engine = with("news.example#?#.a:has-text(Ad)\nnews.example#?#.b:-abp-has(> i)\nnews.example##.c:has(b)\nnews.example#@#.a:has-text(x)")
+    let rules = engine.page_rules(PAGE)
+    assert rules.procedural == [".a:has-text(Ad)"]
+    assert with("news.example##:-abp-properties(top: 0; width: 1px)").page_rules(PAGE).procedural.len() == 1
+    assert selectors(rules.css) == ".b:has(> i);.c:has(b);"
+    assert with("news.example##.a:has(.b:has(.c))").page_rules(PAGE).procedural.len() == 1
+    assert with("news.example##.a:has(.b):not(:has(.c))").page_rules(PAGE).procedural.is_empty()
+    assert with("news.example#?#.a:has-text(Ad)\nnews.example#@#.a:has-text(Ad)").page_rules(PAGE).procedural.is_empty()
+}
+
+test "script rules come with their name and arguments" {
+    let engine = with("news.example##+js(set, a.b, 1)\nnews.example##+js(acs, 'x, y', z\\,w)\nnews.example##+js(nobab)\nother.example##+js(nobab)")
+    let scripts = engine.page_rules(PAGE).scripts
+    assert scripts == [
+        adblock.Script { name: "set", args: ["a.b", "1"] },
+        adblock.Script { name: "acs", args: ["x, y", "z,w"] },
+        adblock.Script { name: "nobab", args: [] },
+    ]
+    assert with("news.example##+js(a, 'b'  , \"it's\", 'c' d, )").page_rules(PAGE).scripts[0].args == ["b", "it's", "'c' d", ""]
+    assert with("news.example##+js(a, 'b\\'c', `d,e`)").page_rules(PAGE).scripts[0].args == ["b\\'c", "d,e"]
+    assert with("news.example##+js(set, a, 1)\nnews.example#@#+js(set,a,1)").page_rules(PAGE).scripts.is_empty()
+    assert with("news.example##+js(set, a, 1)\nnews.example#@#+js()").page_rules(PAGE).scripts.is_empty()
+    assert with("news.example##+js(set, a, 1)\nnews.example#@#+js(set, a, 2)").page_rules(PAGE).scripts.len() == 1
+    assert with("news.example##+js(set, a, 1)\n@@||news.example^$$elemhide").page_rules(PAGE).scripts.len() == 1
+    assert with("news.example##+js(set, a, 1)\n@@||news.example^$$document").page_rules(PAGE).scripts.is_empty()
+}
+
+test "a selector can't break out of its own rule" {
+    for bad in [".a{color:red} b", ".a {b:c} d {e:f}", ".a {b:url(x)}", "a {}", ".a } b { x", "b/* x", ".a[b=\"", ".a[b", ".a)", "</style><script>", "@import 'x'", ".a;b", ".a\\", "a:style(background: url(//x.example))",
+        "a:style(b: image-set('x'))", "a:style(b: \\75rl(x))", "a:style(a: b} c{d: e)", "a:style(a: b /*)", "a:style(@x)", "a:style(src: SRC('//x'))", "", ":style(a: b)", "^script", "+js()", "+js(trusted-set-cookie, a, b)"] {
+        let engine = adblock.Engine.new()
+        let report = engine.add("news.example##$bad\n")
+        assert report.hiding == 0
+        assert report.skipped.len() == 1
+        assert engine.page_rules(PAGE).css == ""
+        assert engine.page_rules(PAGE).scripts.is_empty()
+    }
+    // A `\\` takes the meaning from the one character after it, and no more.
+    assert hides("news.example##.a\\}b", PAGE) == ".a\\}b;"
+    assert hides("news.example##.a\\\\} b", PAGE) == ""
+    assert hides("news.example##.a\\{b} c", PAGE) == ""
+    assert hides("news.example##a[b=\"\\\"} c", PAGE) == ""
+    assert hides("news.example##a[b=c/d]", PAGE) == "a[b=c/d];"
+    assert hides("news.example##a[b='</style>']", PAGE) == ""
+    assert hides("news.example##a[b=\"} { /* ; @ (\"]", PAGE) == "a[b=\"} { /* ; @ (\"];"
+}
+
+test "what only works for one site must name one" {
+    for bad in ["##+js(nobab)", "##.a:style(b: c)", "##.a:has-text(b)", "~news.example##+js(nobab)", "a b##.c", "news.example#%#window.x = 1", "news.example#$$#log hi"] {
+        let engine = adblock.Engine.new()
+        let report = engine.add(bad)
+        assert report.hiding == 0
+        assert report.skipped.len() == 1
+    }
+}
+
+test "pages that aren't on a site have no rules" {
+    let engine = with("##.a\n##div[c]")
+    assert engine.page_rules("about:blank").css == ""
+    assert !engine.page_rules("about:blank").general
+    assert engine.css_for("data:text/html,x", ["a"], []) == ""
+    assert selectors(engine.page_rules("blob:https://news.example/1").css) == "div[c];"
+}
+
+test "tricks that fool a reader of CSS don't get through" {
+    for bad in ["a\\</style><img src=x onerror=alert(1)>", "a[b='\\</style>']", "a\\\u{1}", "url(x'){}body{background:red}z[a=')", "URL(x'){}b{}z[a=')", "a:not(url(x\"){}b{}z[a=\"))",
+        "u\\72 l(x'){}b{}z[a=')", "u\\000072 l(x'){}b{}z[a=')", "\\75 rl(x'){}b{}z[a=')", "\\url(x'){}b{}z[a=')", "ur\\l(x'){}b{}z[a=')", "url(x)", "+url(x)", "u+0url(x)"] {
+        let engine = adblock.Engine.new()
+        assert engine.add("news.example##$bad\n##$bad\n").hiding == 0
+        assert engine.page_rules(PAGE).css == ""
+    }
+    // Brackets that close the wrong one, and marks right after an escape of one digit or more.
+    for bad in ["a:not(b]", "a[b)", "a[b)} c", "a:not(b]} c{", ".\\a{} c", ".\\aa{} c", ".\\a} c", ".\\0000a1{} c", "a[b=\"\\a\"} c"] {
+        assert hides("news.example##$bad", PAGE) == ""
+    }
+    assert hides("news.example##.a\\61", PAGE) == ".a\\61;"
+    assert hides("news.example##.\\0000315 :not(.b)", PAGE) == ".\\0000315 :not(.b);"
+    assert hides("news.example##.md\\:a:not(.b)", PAGE) == ".md\\:a:not(.b);"
+    assert hides("news.example##.\\31 0:not(.b)", PAGE) == ".\\31 0:not(.b);"
+    assert hides("news.example##a[href*=\"url(\"]", PAGE) == "a[href*=\"url(\"];"
+}
+
+test "an exception to removing is not one to hiding" {
+    assert hides("news.example##.a\nnews.example#@#.a:remove()", PAGE) == ".a;"
+    assert hides("news.example##.a:remove()\nnews.example#@#.a", PAGE) == ".a;"
+    assert hides("news.example##.a:remove()\nnews.example#@#.a {remove: true;}", PAGE) == ""
+}
+
+test "many rules and exceptions about one thing are answered in time" {
+    let list = ""
+    for i in 0..30_000 { list.push("~x$i.example##.ad\nb$i.example#@#.ad\n") }
+    assert with(list).css_for(PAGE, ["ad"], []).len() > 0
+}
+
+test "only what stands in the braces decides what a rule does" {
+    assert hides("news.example##.a {color:red} .b {remove:true}", PAGE) == ""
+    assert hides("news.example##.a:style(top:0):remove()", PAGE) == ""
+    assert hides("news.example##.a:remove():remove()", PAGE) == ""
+    assert hides("news.example##.a { remove: true; }", PAGE) == ".a;"
+}
+
+test "what stands in quotes doesn't make a selector procedural" {
+    assert hides("news.example##a[title=\":contains(x)\"]", PAGE) == "a[title=\":contains(x)\"];"
+    assert with("news.example##.a:has(b[c=\")\"] :has(d))").page_rules(PAGE).procedural.len() == 1
+    assert with("news.example##.a:has(b[c=\":has(\"])").page_rules(PAGE).procedural.is_empty()
+    assert with("news.example##.a:has-text(Don't) > b").page_rules(PAGE).procedural.len() == 1
+    assert with("news.example##.a:matches-property(x)").page_rules(PAGE).procedural.len() == 1
+}
+
+test "an exception to a script has to split its arguments the same way" {
+    assert with("news.example##+js(a, \"b, c\")\nnews.example#@#+js(a, b, c)").page_rules(PAGE).scripts.len() == 1
+    assert with("news.example##+js(a, \"b, c\")\nnews.example#@#+js(a, 'b, c')").page_rules(PAGE).scripts.is_empty()
+}

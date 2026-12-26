@@ -1,0 +1,174 @@
+/// Rules that change a request instead of blocking it.
+namespace adblock.tests
+
+const AD: str = "https://ads.example/a.js"
+
+priv fn clean(list: str, url: str) -> str { with(list).clean(url, "", .Document) ?? "same" }
+
+test "a parameter that follows people is taken off an address" {
+    let list = "$$removeparam=utm_source\n$$removeparam=/^fb/"
+    assert clean(list, "https://a.example/?utm_source=x") == "https://a.example/"
+    assert clean(list, "https://a.example/?a=1&utm_source=x&b=2#top") == "https://a.example/?a=1&b=2#top"
+    assert clean(list, "https://a.example/?utm_source&fbclid=1&a") == "https://a.example/?a"
+    assert clean(list, "https://a.example/?a=1&utm_sourced=x") == "same"
+    assert clean(list, "https://a.example/#?utm_source=x") == "same"
+    assert clean(list, "https://a.example/") == "same"
+    assert clean(list, "https://a.example/?UTM_source=x") == "same"
+    assert clean("$$removeparam=/^ab/i", "https://a.example/?ABC=1&b") == "https://a.example/?b"
+    assert clean("$$removeparam=/^ab/", "https://a.example/?ABC=1&b") == "same"
+    assert clean("$$removeparam=a b", "https://a.example/?a%20b=1") == "https://a.example/"
+    assert clean("$$removeparam=/=no$$/", "https://a.example/?x=no&y=now") == "https://a.example/?y=now"
+}
+
+test "all parameters can go, or all but one" {
+    assert clean("||a.example^$$removeparam", "https://a.example/?a=1&b=2#x") == "https://a.example/#x"
+    assert clean("||a.example^$$removeparam", "https://b.example/?a=1") == "same"
+    assert clean("||a.example^$$removeparam=~b", "https://a.example/?a=1&b=2&c") == "https://a.example/?b=2"
+}
+
+test "cleaning has exceptions" {
+    let list = "$$removeparam=a\n$$removeparam=b\n"
+    let url = "https://x.example/?a&b"
+    assert clean("$list@@||x.example^$$removeparam=a", url) == "https://x.example/?a"
+    assert clean("$list@@||x.example^$$removeparam", url) == "same"
+    assert clean("$list@@||x.example^$$document", url) == "same"
+    assert clean("$list||x.example^$$removeparam=a,badfilter\n$$removeparam=b,badfilter", url) == "https://x.example/?b"
+}
+
+test "cleaning is for pages, frames and what scripts fetch, unless a rule says more" {
+    let engine = with("$$removeparam=a")
+    assert engine.clean("https://x.example/?a", PAGE, .Xhr) is .Some(_)
+    assert engine.clean("https://x.example/?a", PAGE, .Subdocument) is .Some(_)
+    assert engine.clean("https://x.example/?a", PAGE, .Image) is .None
+    assert with("$$removeparam=a,image").clean("https://x.example/?a", PAGE, .Image) is .Some(_)
+    assert !engine.check("https://x.example/?a", PAGE, .Xhr).is_blocked()
+}
+
+test "a policy is added to a page" {
+    let list = "||news.example^$$csp=script-src 'none'\n||news.example^$$csp=worker-src 'none'; frame-src *,domain=news.example\n"
+    assert with(list).policies(PAGE, "", .Document) == ["script-src 'none'", "worker-src 'none'; frame-src *"]
+    assert with(list).policies(PAGE, PAGE, .Image).is_empty()
+    assert with(list).policies("https://a.example/", "", .Document).is_empty()
+    assert with("$list@@||news.example^$$csp=script-src 'none'").policies(PAGE, "", .Document) == ["worker-src 'none'; frame-src *"]
+    assert with("$list@@||news.example^$$csp").policies(PAGE, "", .Document).is_empty()
+    assert with("$list@@||news.example^$$document").policies(PAGE, "", .Document).is_empty()
+    assert !blocks_as(list, PAGE, "", .Document)
+    for bad in ["||a.example^$$csp", "||a.example^$$csp=", "||a.example^$$csp=report-uri https://x.example", "||a.example^$$csp=a; REPORT-TO x", "||a.example^$$csp=a\u{1}b", "||a.example^$$csp=aüb", "||a.example^$$csp=a\u{7f}"] {
+        let engine = adblock.Engine.new()
+        assert engine.add(bad).skipped.len() == 1
+    }
+}
+
+test "a blocked request can have a stand-in" {
+    assert with("||ads.example^$$redirect=noopjs").stand_in(AD, PAGE, .Script) == .Some("noopjs")
+    assert with("||ads.example^\n||ads.example^$$redirect-rule=noopjs").stand_in(AD, PAGE, .Script) == .Some("noopjs")
+    assert with("||ads.example^$$redirect-rule=noopjs").stand_in(AD, PAGE, .Script) is .None
+    assert !blocks("||ads.example^$$redirect-rule=noopjs", AD)
+    assert with("||ads.example^").stand_in(AD, PAGE, .Script) is .None
+    assert with("||ads.example^$$redirect=a\n||ads.example^$$redirect=b:5\n||ads.example^$$redirect=c:-1").stand_in(AD, PAGE, .Script) == .Some("b")
+    assert with("||ads.example^$$rewrite=abp-resource:blank-js").stand_in(AD, PAGE, .Script) == .Some("blank-js")
+    assert with("||ads.example^$$redirect=a\n@@||ads.example^$$redirect-rule=a").stand_in(AD, PAGE, .Script) is .None
+    assert with("||ads.example^$$redirect=a\n@@||ads.example^$$redirect-rule").stand_in(AD, PAGE, .Script) is .None
+    assert blocks("||ads.example^$$redirect=a\n@@||ads.example^$$redirect-rule", AD)
+    assert with("||ads.example^$$empty").stand_in(AD, PAGE, .Script) == .Some("empty")
+    assert with("||ads.example^$$redirect=a\n@@||news.example^$$document").stand_in(AD, PAGE, .Script) is .None
+}
+
+test "a long address is cleaned in time" {
+    let many = "a=1&".repeat(50_000)
+    let list = "$$removeparam=/^(b+)+c/\n"
+    for i in 0..300 { list.push("$$removeparam=p$i\n") }
+    let engine = with(list)
+    assert engine.clean("https://x.example/?${many}p7=1", "", .Document) == .Some("https://x.example/?${many[..many.len() - 1]}")
+}
+
+test "an address can't make cleaning take long" {
+    let engine = with("$$removeparam=/^(b+)+c/\n$$removeparam=/^utm/")
+    for each in [20u64, 24, 28, 32] {
+        let query = "x=1"
+        for i in 0..2_000 { query.push("&${"b".repeat(each)}$i") }
+        assert engine.clean("https://x.example/?$query&utm=1", "", .Document) == .Some("https://x.example/?$query")
+    }
+}
+
+test "badfilter tells a stand-in from a block" {
+    assert blocks("||ads.example^$$redirect=noopjs\n||ads.example^$$redirect-rule=noopjs,badfilter", AD)
+    assert !blocks("||ads.example^$$redirect=noopjs\n||ads.example^$$redirect=noopjs,badfilter", AD)
+}
+
+test "an exception to a stand-in needn't say how it ranks" {
+    assert with("||ads.example^$$redirect=noopjs:100\n@@||ads.example^$$redirect-rule=noopjs").stand_in(AD, PAGE, .Script) is .None
+    assert with("||ads.example^$$redirect=noopjs:100\n@@||ads.example^$$redirect-rule=noop").stand_in(AD, PAGE, .Script) == .Some("noopjs")
+}
+
+test "the old name for a video stand-in is about videos" {
+    assert !blocks("||ads.example^$$mp4", AD)
+    assert blocks_as("||ads.example^$$mp4", AD, PAGE, .Media)
+    assert blocks("||ads.example^$$mp4,script", AD)
+}
+
+test "a stand-in's name can't lead anywhere else" {
+    for bad in ["", "../../secret.txt", "https://evil.example/x.js", "//evil.example/x.js", "/etc/passwd", "a\\b", "a/../b", "a?b", "a b", "a%2e", ":5", "c:/x"] {
+        for option in ["redirect", "redirect-rule", "rewrite"] {
+            let engine = adblock.Engine.new()
+            assert engine.add("||ads.example^$$$option=$bad").skipped.len() == 1
+        }
+    }
+    assert with("||ads.example^$$redirect=google-analytics.com/analytics.js:5").stand_in(AD, PAGE, .Script) == .Some("google-analytics.com/analytics.js")
+    assert with("||ads.example^$$redirect=noop-0.1s.mp3").stand_in(AD, PAGE, .Script) == .Some("noop-0.1s.mp3")
+}
+
+test "commas inside a regular expression belong to it" {
+    assert clean("$$removeparam=/^a{1,2}=/,domain=x.example", "https://x.example/?aa=1&aaa=1") == "https://x.example/?aaa=1"
+    assert clean("||x.example^$$removeparam=~/^a{1,2}=/", "https://x.example/?aa=1&b=1") == "https://x.example/?aa=1"
+    let engine = adblock.Engine.new()
+    let report = engine.add("@@*$$ghide,domain=/news[a-z]{0,5}\\.example/\n||a.example^$$domain=b.example|/c{1,2}/,script")
+    assert report.skipped.map { s => s.line } == [1, 2]
+}
+
+test "a parameter's name ends at the first equals sign that isn't spelled out" {
+    assert clean("$$removeparam=a", "https://x.example/?a%3Db=1&c=2") == "same"
+    assert clean("$$removeparam=a=b", "https://x.example/?a%3Db=1&c=2") == "https://x.example/?c=2"
+    assert clean("||x.example^$$removeparam=~c", "https://x.example/?a%3Db=1&c=2") == "https://x.example/?c=2"
+}
+
+test "a rule that changes everything everywhere is left out, but one that only offers a stand-in is not" {
+    assert with("*$$redirect-rule=noopjs\n||ads.example^").stand_in(AD, PAGE, .Script) == .Some("noopjs")
+    assert clean("$$removeparam", "https://x.example/?a=1") == "same"
+    assert clean("$$removeparam=a\n@@$$removeparam", "https://x.example/?a=1") == "same"
+}
+
+test "a line full of marks is read in time" {
+    let engine = adblock.Engine.new()
+    let _ = engine.add("${"$$a=".repeat(200_000)},,\n${"||a^$$domain=/x|".repeat(50_000)}\n${"|/".repeat(200_000)}\nx$$domain=${"|/a".repeat(200_000)}\n")
+    assert !engine.check(AD, PAGE, .Script).is_blocked()
+}
+
+test "a rule can only make one change" {
+    let engine = adblock.Engine.new()
+    let report = engine.add("$$removeparam=x,removeparam=y\n||a.example^$$csp=img-src x,removeparam=y\n||a.example^$$redirect=a,redirect-rule=b")
+    assert report.skipped.len() == 3
+}
+
+test "of two stand-ins an important one wins" {
+    assert with("||ads.example^$$redirect=b:5\n||ads.example^$$redirect=a,important").stand_in(AD, PAGE, .Script) == .Some("a")
+    assert with("||ads.example^$$redirect=a,important\n||ads.example^$$redirect=b:5").stand_in(AD, PAGE, .Script) == .Some("a")
+    assert with("||ads.example^$$redirect=a:-5\n||ads.example^$$redirect=b").stand_in(AD, PAGE, .Script) == .Some("b")
+}
+
+test "a stand-in's name isn't a folder" {
+    for bad in [".", "a/.", "x/./y", "a/", "x//y"] {
+        let engine = adblock.Engine.new()
+        assert engine.add("||ads.example^$$redirect=$bad").skipped.len() == 1
+    }
+}
+
+test "a rule that takes off every parameter has to name a site" {
+    for bad in ["~zzz", "/^/", "/./", "/.*/i", "~/^zzz=/"] {
+        assert clean("$$removeparam=$bad", "https://x.example/?a=1&b=2") == "same"
+        assert clean("|https://$$removeparam=$bad", "https://x.example/?a=1&b=2") == "same"
+        assert clean("$$removeparam=$bad,domain=x.example", "https://x.example/?a=1&b=2") == "https://x.example/"
+        assert clean("||x.example^$$removeparam=$bad", "https://x.example/?a=1&b=2") == "https://x.example/"
+    }
+    assert clean("$$removeparam=/^a/", "https://x.example/?a=1&b=2") == "https://x.example/?b=2"
+}

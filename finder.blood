@@ -1,0 +1,134 @@
+/// Regular expressions, and the limits on what they and other patterns may cost.
+namespace adblock
+
+/// How much work one question may take, counted in steps of about a nanosecond or two. A list, a page or both
+/// together can ask for far more, and what's then still open is answered without looking further.
+const MOST_WORK: u64 = 100_000_000
+
+/// How many steps a regular expression may unfold into. `(a{1000}){1000}` is short but takes a million.
+const LARGEST_REGEX: u64 = 4_000
+
+/// The same for all of an engine's regular expressions together, where even the smallest counts as `REGEX_BASE`,
+/// since each takes some 50 kB of memory. This leaves room for about 2,000 of the usual size.
+const LARGEST_REGEXES: u64 = 300_000
+const REGEX_BASE: u64 = 100
+
+/// What one try costs with the machine that goes back and tries again, and what it costs if it gives up.
+const RETRYING_WORK: u64 = 1_000_000
+const GIVING_UP_WORK: u64 = 50_000_000
+
+priv enum Machine {
+    /// Takes work in proportion to the text, but doesn't know every kind of expression.
+    Steady { matcher: Box<regex.Matcher> }
+    /// Knows more, such as `(?!...)`, but may have to go back and try again very often.
+    Retrying { matcher: Box<regex.PcreMatcher> }
+}
+
+struct Finder { machine: Machine, size: u64 }
+
+fn Finder.compile(source: str, cased: bool) -> Finder fails { Unsupported } {
+    let size = unfolded_size(source)
+    if size > LARGEST_REGEX { fail Unsupported { why: "its regular expression is too big" } }
+    let marked = "${if cased { "" } else { "(?i)" }}$source"
+    let steady: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(marked, regex.CompileOptions { unicode: false, budget: .Runtime })?)
+    } catch { regex.Refused { .. } => .None }
+    if steady is .Some(matcher) { return Finder { machine: .Steady { matcher: Box.new(matcher) }, size } }
+    let options = regex.PcreOptions { case_insensitive: !cased, need_captures: false }
+    let matcher = regex.compile_pcre_with(source, options) catch {
+        regex.Refused { why, .. } => fail Unsupported { why: "its regular expression can't be read: $why" }
+    }
+    Finder { machine: .Retrying { matcher: Box.new(matcher) }, size }
+}
+
+/// Whether the expression fits somewhere in `text`. `unsure` is the answer when there's no work left to tell.
+fn Finder.finds(f: Finder, text: str, mut left: u64, unsure: bool) -> bool {
+    match f.machine {
+        .Steady { matcher } => {
+            let cost = if matcher.view().uses_pike() { (text.len() + 1) * f.size * 8 } else { text.len() + 1 }
+            if !spend(mut left, cost) { return unsure }
+            matcher.view().is_match_bytes_at(text, 0)
+        }
+        .Retrying { matcher } => {
+            if !spend(mut left, RETRYING_WORK + text.len()) { return unsure }
+            try { matcher.view().try_is_match(text)? } catch { regex.MatchLimitExceeded {} => {
+                let _ = spend(mut left, GIVING_UP_WORK)
+                unsure
+            } }
+        }
+    }
+}
+
+/// Takes `cost` off what's left. If there isn't enough, nothing is left.
+fn spend(mut left: u64, cost: u64) -> bool {
+    let is_enough = cost <= left
+    left = if is_enough { left - cost } else { 0 }
+    is_enough
+}
+
+/// About how many single characters an expression looks for once its counts, such as `{3,5}`, are written out.
+fn unfolded_size(source: str) -> u64 {
+    let bytes: [u8] = source
+    // The size so far of each group that is still open.
+    let outer: Vec<u64> = []
+    let size: u64 = 0
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if b == '(' {
+            outer.push(size)
+            size = 0
+            last = 0
+        } else if b == ')' {
+            last = size + 1
+            size = capped((outer.pop() ?? 0) + last)
+        } else if b == '{' && count_at(bytes, i) is .Some((count, end)) {
+            let more = capped(last * count)
+            size = capped(size + more)
+            last = capped(last + more)
+            i = end
+        } else if !(b is '*' | '+' | '?' | '|') {
+            if b == '\\' { i += 1 }
+            if b == '[' { i = set_end(bytes, i) }
+            size = capped(size + 1)
+            last = 1
+        }
+    }
+    outer.fold(size) { sum, before => capped(sum + before) }
+}
+
+/// Keeps a size small enough to calculate with.
+priv fn capped(size: u64) -> u64 { if size > 1_000_000 { 1_000_000 } else { size } }
+
+/// The highest number of a count such as `3}`, `3,}` or `3, 5}`, and where the count ends.
+priv fn count_at(bytes: [u8], from: u64) -> Option<(u64, u64)> {
+    let highest: u64 = 0
+    let number: u64 = 0
+    let has_number = false
+    for i in from..bytes.len() {
+        let b = bytes[i]
+        if std.text.is_ascii_digit(b) {
+            number = capped(number * 10 + (b - '0').to_u64())
+            has_number = true
+            if number > highest { highest = number }
+        } else if b == ',' {
+            number = 0
+        } else if b == '}' {
+            return if has_number { .Some((highest, i + 1)) } else { .None }
+        } else if b != ' ' {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Where a set such as `[^]a-z]` ends, if `from` is just after its `[`.
+priv fn set_end(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    if i < bytes.len() && bytes[i] == '^' { i += 1 }
+    if i < bytes.len() && bytes[i] == ']' { i += 1 }
+    while i < bytes.len() && bytes[i] != ']' { i += if bytes[i] == '\\' { 2 } else { 1 } }
+    i + 1
+}

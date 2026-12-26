@@ -19,6 +19,11 @@ const KIND_NAMES: [(str, Kind); 27] = [
 
 const ALL_KINDS: u32 = 0x3fff
 
+/// Not kinds of request, but parts of what's done to a page, which exceptions can switch off in the same way:
+/// hiding by rules for every site, and by rules that name the site.
+const GENERAL_HIDING: u32 = 0x4000
+const SITE_HIDING: u32 = 0x8000
+
 /// What a rule covers when it names no kinds: everything a page loads, but no pages being opened.
 const LOADED_KINDS: u32 = 0x2ffe
 

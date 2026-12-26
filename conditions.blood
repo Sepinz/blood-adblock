@@ -1,0 +1,88 @@
+/// The parts of a list between `!#if` and `!#endif`, which only some blockers should use.
+namespace adblock
+
+/// Where a line stands: `on` if it counts, and `other` if what follows `!#else` does.
+@derive(Copy)
+priv struct Branch { on: bool, other: bool }
+
+struct Conditions { branches: Vec<Branch> }
+
+fn Conditions.new() -> Conditions { Conditions { branches: [] } }
+
+fn Conditions.is_on(c: Conditions) -> bool { c.branches.is_empty() || c.branches[c.branches.len() - 1].on }
+
+/// Follows a line that starts with `!#if`, `!#else` or `!#endif`. Any other changes nothing.
+fn Conditions.follow(mut c: Conditions, line: str, flags: Set<str>) fails { Unsupported } {
+    if line.starts_with("!#endif") {
+        let _ = c.branches.pop() ?? return
+    } else if line.starts_with("!#else") {
+        let branch = c.branches.pop() ?? return
+        c.branches.push(Branch { on: branch.other, other: false })
+    } else if line.starts_with("!#if") {
+        let around = c.is_on()
+        let holds = condition_holds(line[4..].clone(), flags)
+        c.branches.push(Branch { on: around && holds == .Some(true), other: around && holds == .Some(false) })
+        if holds.is_none() { fail Unsupported { why: "its condition can't be read, so what it is about is left out" } }
+    }
+}
+
+/// How deep conditions may nest. Real ones have two or three levels.
+const DEEPEST: u64 = 32
+
+priv struct Reader { text: str, at: u64, depth: u64 }
+
+/// Whether a condition such as `(ext_ublock && !env_mobile)` holds. A name that isn't in `flags` stands
+/// for something false. `None` if the condition is broken.
+priv fn condition_holds(text: str, flags: Set<str>) -> Option<bool> {
+    let r = Reader { text: text.clone(), at: 0, depth: 0 }
+    let answer = r.either(flags) ?? return .None
+    r.skip_spaces()
+    if r.at == r.text.len() { .Some(answer) } else { .None }
+}
+
+fn Reader.skip_spaces(mut r: Reader) {
+    while r.at < r.text.len() && (r.text.byte(r.at) == ' ' || r.text.byte(r.at) == '\t') { r.at += 1 }
+}
+
+/// Steps over `mark` if it comes next.
+fn Reader.takes(mut r: Reader, mark: str) -> bool {
+    r.skip_spaces()
+    if !std.text.matches_at(r.text, r.at, mark) { return false }
+    r.at += mark.len()
+    true
+}
+
+fn Reader.either(mut r: Reader, flags: Set<str>) -> Option<bool> {
+    let answer = r.both(flags) ?? return .None
+    while r.takes("||") {
+        let next = r.both(flags) ?? return .None
+        answer = answer || next
+    }
+    .Some(answer)
+}
+
+fn Reader.both(mut r: Reader, flags: Set<str>) -> Option<bool> {
+    let answer = r.single(flags) ?? return .None
+    while r.takes("&&") {
+        let next = r.single(flags) ?? return .None
+        answer = answer && next
+    }
+    .Some(answer)
+}
+
+fn Reader.single(mut r: Reader, flags: Set<str>) -> Option<bool> {
+    let not = false
+    while r.takes("!") { not = !not }
+    if r.takes("(") {
+        r.depth += 1
+        if r.depth > DEEPEST { return .None }
+        let inner = r.either(flags) ?? return .None
+        r.depth -= 1
+        return if r.takes(")") { .Some(inner != not) } else { .None }
+    }
+    let from = r.at
+    while r.at < r.text.len() && (std.text.is_ascii_alnum(r.text.byte(r.at)) || r.text.byte(r.at) == '_') { r.at += 1 }
+    if r.at == from { return .None }
+    let name = r.text[from..r.at].clone()
+    .Some((name == "true" || flags.contains(name)) != not)
+}

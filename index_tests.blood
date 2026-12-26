@@ -1,10 +1,16 @@
 /// Checks that hold for any rules and requests, tried on ones put together from awkward pieces.
 namespace adblock
 
-const RULE_PIECES: [str; 40] = [
+const RULE_PIECES: [str; 45] = [
     "||", "|", "*", "^", ".", "/", "@@", "$$", "$$script", "$$third-party", "$$~image", "$$important", "$$badfilter", "$$document",
     "$$match-case", "$$domain=a.com", "$$domain=~b.a.com|a.com", "$$domain=a.*", ",xhr", ",domain=b.com", ",denyallow=ads.com",
     "ads", "AD", "ad", "a", "b", "a.com", "b.a.com", "ads.com", "com", "http", "://", "?", "=", "%20", "_", "-", "ü", "##", "/a[bd]+/",
+    "$$removeparam=a", "$$csp=a b", "$$redirect-rule=a", "$$generichide", "$$redirect=b:2",
+]
+
+const HIDING_PIECES: [str; 40] = [
+    "##", "##", "##", "#@#", "#@#", "#?#", "a.com", "~b.a.com", "a.*", ",", ".ad", "#ad", ".b", " > ", "div", "[a=\"b\"]", ":has(", ")", "(", "[", "]",
+    "\"", "'", "\\", "{", "}", ";", "/*", "*/", "@", "</style>", ":style(", "top:0", ":has-text(", "+js(", "+js()", "url(", ":remove()", "\u{1}", " {top:0}",
 ]
 
 const URL_PIECES: [str; 24] = [
@@ -16,7 +22,7 @@ const PAGES: [str; 6] = ["https://a.com/", "https://b.a.com/ad", "http://ads.com
 priv fn random_list(mut random: std.Tape) -> str {
     let out = ""
     for _ in 0..random.pick(12) {
-        for _ in 0..1 + random.pick(6) { out.push(RULE_PIECES[random.pick(40)]) }
+        for _ in 0..1 + random.pick(6) { out.push(RULE_PIECES[random.pick(45)]) }
         out.push("\n")
     }
     out
@@ -31,7 +37,8 @@ priv fn random_url(mut random: std.Tape) -> str {
 /// Whether any rule that `wanted` accepts is about `q`, found by trying every one.
 priv fn any_rule(e: Engine, q: Query, wanted: Rule -> bool) -> bool {
     for i in 0..e.rules.len() {
-        if !e.dead.contains(i.to_u32()) && wanted(e.rules[i]) && e.rules[i].matches(q) { return true }
+        let left = MOST_WORK
+        if !e.dead.contains(i.to_u32()) && wanted(e.rules[i]) && e.rules[i].matches(q, mut left, false) { return true }
     }
     false
 }
@@ -45,10 +52,12 @@ test "the index finds a rule exactly when trying every rule does" (seed: u64) {
             let kind = [Kind.Script, Kind.Image, Kind.Xhr, Kind.Document][random.pick(4)]
             let url = random_url(mut random)
             let .Some(q) = engine.query(url, PAGES[random.pick(6)], kind) else { assert Address.parse(url).is_none(); continue }
-            assert engine.first(engine.blocks, q, false).is_some() == any_rule(engine, q) { r => !r.exception && !r.options.important }
-            assert engine.first(engine.important, q, false).is_some() == any_rule(engine, q) { r => !r.exception && r.options.important }
-            assert engine.first(engine.exceptions, q, false).is_some() == any_rule(engine, q) { r => r.exception }
-            assert engine.first(engine.exceptions, q, true).is_some() == any_rule(engine, q) { r => r.exception && r.options.important }
+            assert engine.first(engine.blocks, q, false).is_some() == any_rule(engine, q) { r => !r.exception && !r.options.important && !r.options.only_changes }
+            assert engine.first(engine.important, q, false).is_some() == any_rule(engine, q) { r => !r.exception && r.options.important && !r.options.only_changes }
+            assert engine.first(engine.exceptions, q, false).is_some() == any_rule(engine, q) { r => r.exception && !r.options.only_changes }
+            assert engine.first(engine.exceptions, q, true).is_some() == any_rule(engine, q) { r => r.exception && r.options.important && !r.options.only_changes }
+            assert !engine.all(engine.changes, q).is_empty() == any_rule(engine, q) { r => !r.exception && !r.options.change.is_nothing() }
+            assert !engine.all(engine.change_exceptions, q).is_empty() == any_rule(engine, q) { r => r.exception && r.options.only_changes }
         }
     }
 }
@@ -62,8 +71,72 @@ test "nothing in a list or an address stops the program" (seed: u64) {
         assert report.rules + report.hiding + report.skipped.len() <= std.text.count(list, "\n")
         for _ in 0..4 {
             let url = random_url(mut random)
-            let _ = engine.check(url, random_url(mut random), .Script)
+            let page = random_url(mut random)
+            let _ = engine.check(url, page, .Script)
+            let _ = engine.stand_in(url, page, .Script)
+            let _ = engine.policies(url, page, .Document)
+            // What comes out clean stays that way.
+            if engine.clean(url, page, .Xhr) is .Some(cleaned) { assert engine.clean(cleaned, page, .Xhr).is_none() }
             let _ = Suffixes.common().site(url)
         }
     }
+}
+
+test "the hiding rules found are those that trying every one finds, and their CSS holds together" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    for _ in 0..60 {
+        let engine = Engine.new()
+        let list = ""
+        for _ in 0..random.pick(14) {
+            for _ in 0..random.pick(3) { list.push(["a.com", "a.*", "~b.a.com", ",", "b.com"][random.pick(5)]) }
+            list.push(["##", "##", "#@#", "#?#"][random.pick(4)])
+            for _ in 0..1 + random.pick(4) { list.push(HIDING_PIECES[random.pick(40)]) }
+            list.push("\n")
+        }
+        let _ = engine.add(list)
+        for page in PAGES {
+            let rules = engine.page_rules(page)
+            let css = "${rules.css}${engine.css_for(page, ["ad", "b", "ad"], ["ad"])}"
+            let found = rules.procedural.len() + rules.scripts.len()
+            for line in css.lines() {
+                if line.is_empty() { continue }
+                found += 1
+                assert stands_alone(line)
+            }
+            let wanted: u64 = 0
+            if engine.query(page, page, .Document) is .Some(q) {
+                for i in 0..engine.hiding.rules.len() {
+                    if engine.hiding.rules[i].effect is .Run { script: _ } && engine.hiding.is_excepted("+js()", q) { continue }
+                    // A rule for every site by a class or id that the page wasn't said to have.
+                    if !engine.hiding.rules[i].pages.any({ p => !p.not }) && engine.hiding.rules[i].effect is .Css { selector, .. }
+                        && needed_name(selector) is .Some(name) && !(name is ".ad" | ".b" | "#ad") { continue }
+                    if !engine.hiding.on_page([i.to_u32()], q).is_empty() { wanted += 1 }
+                }
+            }
+            assert found == wanted
+        }
+    }
+}
+
+/// Whether a line of CSS is one whole rule, reading it as a browser does: a selector, `{`, a style and `}`.
+priv fn stands_alone(line: str) -> bool {
+    let braces = ""
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' { i += 2; continue }
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '{' || b == '}' {
+            if b == '}' && i + 1 != line.len() { return false }
+            braces.push(if b == '{' { "{" } else { "}" })
+        } else if std.text.matches_at(line, i, "/*") || std.text.matches_at(line, i, "</") {
+            return false
+        }
+        i += 1
+    }
+    i == line.len() && quote == 0 && braces == "{}"
 }

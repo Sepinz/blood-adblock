@@ -1,7 +1,7 @@
 /// Command line for `blockcheck`.
 namespace blockcheck
 
-const VERSION: str = "blockcheck 0.1.0"
+const VERSION: str = "blockcheck 0.2.0"
 
 @derive(cli.Command)
 priv struct Cli {
@@ -10,6 +10,7 @@ priv struct Cli {
     @cli.Command(short: "k", value_name: "KIND", help: "what is asked for: script (default), image, xhr, document, ...") priv kind: Option<str>,
     @cli.Command(value_name: "FILE", help: "the Public Suffix List, to tell sites apart exactly") priv suffixes: Option<str>,
     @cli.Command(value_name: "FILE", help: "check a file of requests: KIND, page and URL on each line, with tabs between") priv requests: Option<str>,
+    @cli.Command(help: "take each address as a page, and show what to hide and run on it") priv hide: bool,
     @cli.Command(help: "show the lines that were left out and why") priv skipped: bool,
     @cli.Command(positional: true, value_name: "URL", help: "addresses to check") priv urls: Vec<str>,
 }
@@ -45,9 +46,11 @@ priv fn check(options: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } 
     for path in options.list {
         let report = engine.add(read(path)?)
         if options.skipped { list_skipped(mut out, path, report) }
-        std.sys.Stdio.eprintln("$path: ${report.rules} rules, ${report.hiding} about hiding parts of pages (not used), ${report.skipped.len()} left out")
+        std.sys.Stdio.eprintln("$path: ${report.rules} rules, ${report.hiding} about hiding, ${report.skipped.len()} left out")
     }
-    for url in options.urls { explain(mut out, url, engine.check(url, options.page ?? ELSEWHERE, kind)) }
+    for url in options.urls {
+        if options.hide { show_page(mut out, url, engine.page_rules(url)) } else { explain(mut out, url, engine.check(url, options.page ?? ELSEWHERE, kind)) }
+    }
     if options.requests is .Some(path) { check_file(mut out, engine, path)? }
     let _ = std.sys.Stdio.write_out_or_broken_pipe(out) catch {
         std.sys.IoError { kind, .. } => fail Fault { why: "can't write standard output: $kind" }
@@ -75,6 +78,13 @@ priv fn explain(mut out: std.bytes.Bytes, url: str, verdict: adblock.Verdict) {
         .Blocked { rule } => out.push_str("BLOCKED  $url\n         by $rule\n"),
         .Excepted { rule, by } => out.push_str("allowed  $url\n         $rule would block it, but $by makes an exception\n"),
     }
+}
+
+priv fn show_page(mut out: std.bytes.Bytes, url: str, rules: adblock.PageRules) {
+    out.push_str("page     $url\n")
+    out.push_str(rules.css)
+    for selector in rules.procedural { out.push_str("/* takes a script to hide: ${selector.replace("*/", "* /")} */\n") }
+    for script in rules.scripts { out.push_str("/* run: ${"${script.name}(${std.text.join(script.args, ", ")})".replace("*/", "* /")} */\n") }
 }
 
 /// Prints one line for each request in the file at `path`: `blocked`, `excepted` or `allowed`, and the rules.

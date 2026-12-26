@@ -1,0 +1,57 @@
+/// Lists with parts that only some blockers should use.
+namespace adblock.tests
+
+/// Whether a rule between `!#if` with this condition and `!#endif` is used.
+priv fn used(condition: str, flags: [str]) -> bool {
+    let engine = adblock.Engine.new()
+    engine.set_flags(flags)
+    let _ = engine.add("!#if $condition\n||ads.example^\n!#endif")
+    engine.len() == 1
+}
+
+test "a condition decides about the rules after it" {
+    assert used("env_firefox", ["env_firefox"])
+    assert !used("env_firefox", [])
+    assert used("!env_firefox", [])
+    assert used("true", [])
+    assert !used("false", [])
+    assert used("(ext_ublock && !env_mobile)", ["ext_ublock"])
+    assert !used("(ext_ublock && !env_mobile)", ["ext_ublock", "env_mobile"])
+    assert used("a || b && c", ["a"])
+    assert !used("(a || b) && c", ["a"])
+    assert used("!(a||b)", [])
+    assert used("!!a", ["a"])
+}
+
+test "conditions nest and have another side" {
+    let engine = adblock.Engine.new()
+    engine.set_flags(["a"])
+    let report = engine.add("||1.example^\n!#if a\n||2.example^\n!#if b\n||3.example^\n!#else\n||4.example^\n!#endif\n!#else\n||5.example^\n!#if a\n||6.example^\n!#endif\n!#endif\n||7.example^\n!#endif\n||8.example^\n")
+    let on = ""
+    for n in ["1", "2", "3", "4", "5", "6", "7", "8"] {
+        if engine.check("https://$n.example/", PAGE, .Script).is_blocked() { on.push(n) }
+    }
+    assert on == "12478"
+    assert report.rules == 5
+    assert report.skipped.is_empty()
+}
+
+test "a second else changes nothing" {
+    let engine = adblock.Engine.new()
+    let _ = engine.add("!#if true\n||1.example^\n!#else\n||2.example^\n!#else\n||3.example^\n!#endif")
+    assert engine.len() == 1
+}
+
+test "a condition that can't be read leaves both sides out and is reported" {
+    for bad in ["", "a &&", "(a", "a b", "a & b", ")", "!", "a)"] {
+        let engine = adblock.Engine.new()
+        engine.set_flags(["a"])
+        let report = engine.add("!#if $bad\n||x.example^\n!#else\n||y.example^\n!#endif\n||z.example^\n")
+        assert engine.len() == 1
+        assert report.skipped.len() == 1
+        assert report.skipped[0].line == 1
+    }
+    let engine = adblock.Engine.new()
+    let deep = "(".repeat(100_000)
+    assert engine.add("!#if $deep\n||x.example^\n!#endif").skipped.len() == 1
+}

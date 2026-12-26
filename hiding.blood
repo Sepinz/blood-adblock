@@ -1,0 +1,267 @@
+/// Rules about what a page shows: what to hide or restyle on it, and which scripts to run in it.
+namespace adblock
+
+/// A script that a list wants run in a page, such as `set` with `ads.enabled` and `false`. The list only
+/// names it. The scripts themselves come from whoever makes the browser.
+@derive(Eq, Show)
+pub struct Script { name: str, args: Vec<str> }
+
+/// What a rule does with a page.
+enum Effect {
+    /// CSS that hides or restyles: a selector and what goes between its braces.
+    Css { selector: str, style: str }
+    /// A selector that CSS doesn't know.
+    Procedural { selector: str }
+    Run { script: Script }
+}
+
+struct HidingRule {
+    exception: bool
+    pages: Vec<Site>
+    effect: Effect
+    /// What an exception has to say to take this rule away.
+    form: str
+}
+
+const HIDDEN: str = "display:none!important"
+
+/// Parts of selectors that browsers don't know. Finding what they mean takes a script.
+const PROCEDURAL: [str; 20] = [
+    ":has-text(", ":contains(", ":-abp-", ":matches-css", ":matches-attr(", ":matches-media(", ":matches-path(", ":matches-prop(",
+    ":min-text-length(", ":others(", ":upward(", ":nth-ancestor(", ":watch-attr", ":xpath(", ":if(", ":if-not(", ":remove(",
+    ":remove-attr(", ":remove-class(", ":matches-property(",
+]
+
+/// Where the mark of a hiding rule is: `##`, `#@#`, `#?#`, `#$$#`, `#%#` or a mix of them.
+priv fn hiding_mark(text: str) -> Option<(u64, u64)> {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        if bytes[i] != '#' { continue }
+        let j = i + 1
+        while j < bytes.len() && j < i + 4 && (bytes[j] == '@' || bytes[j] == '?' || bytes[j] == '$' || bytes[j] == '%') { j += 1 }
+        if j < bytes.len() && bytes[j] == '#' { return .Some((i, j + 1)) }
+    }
+    .None
+}
+
+/// Reads a rule whose mark is at `from..to`.
+fn HidingRule.parse(text: str, from: u64, to: u64) -> HidingRule fails { Unsupported } {
+    let mark = text[from..to].clone()
+    if mark.contains("%") { fail Unsupported { why: "it brings its own script, which isn't supported" } }
+    let pages: Vec<Site> = if from == 0 || from == 1 && text.starts_with("*") { [] } else { sites(text[..from].clone(), ",")? }
+    let exception = mark.contains("@")
+    let body = std.text.trim(text[to..].clone())
+    let effect = if mark.contains("$$") || body.ends_with("}") { styled(body)? } else { effect_of(body, exception)? }
+    if !exception && !pages.any({ s => !s.not }) && !(effect is .Css { style, .. } && style == HIDDEN) { fail Unsupported { why: "a rule like this has to name a site" } }
+    // Taking a thing out is done by hiding it, but an exception to one isn't an exception to the other.
+    let form = if is_removal(body) { "${effect.form()}:remove()" } else { effect.form() }
+    HidingRule { exception, pages, effect, form }
+}
+
+priv fn is_removal(body: str) -> bool {
+    if body.ends_with(":remove()") { return true }
+    let at = std.text.find(body, " {") ?? return false
+    body[at..].clone().replace(" ", "").replace(";", "") == "{remove:true}"
+}
+
+/// Reads what stands after `##`.
+priv fn effect_of(body: str, exception: bool) -> Effect fails { Unsupported } {
+    if body.starts_with("+js(") && body.ends_with(")") { return .Run { script: Script.parse(body[4..body.len() - 1].clone(), exception)? } }
+    if body.starts_with("^") { fail Unsupported { why: "it changes a page before it's read, which isn't supported" } }
+    if body.ends_with(":remove()") { return hidden(body[..body.len() - 9].clone())? }
+    let style_at = std.text.rfind(body, ":style(") ?? body.len()
+    if style_at < body.len() && body.ends_with(")") {
+        return restyled(body[..style_at].clone(), body[style_at + 7..body.len() - 1].clone())?
+    }
+    hidden(body)?
+}
+
+/// Reads a selector with a style of its own, such as `.ad { height: 1px; }`.
+priv fn styled(body: str) -> Effect fails { Unsupported } {
+    let at = std.text.find(body, " {") ?? fail Unsupported { why: "it brings its own script, which isn't supported" }
+    if !body.ends_with("}") { fail Unsupported { why: "it brings its own script, which isn't supported" } }
+    let style = std.text.trim(body[at + 2..body.len() - 1].clone())
+    if is_removal(body) { return hidden(body[..at].clone())? }
+    restyled(body[..at].clone(), style)?
+}
+
+priv fn hidden(text: str) -> Effect fails { Unsupported } {
+    let selector = text.replace(":-abp-has(", ":has(")
+    let plain = without_quoted(selector)
+    if plain.contains(":style(") || plain.contains(":remove()") { fail Unsupported { why: "it does two things at once" } }
+    if is_procedural(plain) { return .Procedural { selector } }
+    if !is_closed(selector) { fail Unsupported { why: "its selector can't be read" } }
+    .Css { selector, style: HIDDEN.clone() }
+}
+
+priv fn restyled(text: str, style: str) -> Effect fails { Unsupported } {
+    let .Css { selector, .. } = hidden(text)? else { fail Unsupported { why: "it restyles what CSS can't find" } }
+    if !is_harmless(style) { fail Unsupported { why: "its style could load something or break out of its rule" } }
+    .Css { selector, style: style.clone() }
+}
+
+/// A selector with the text in its quotes left out, which can look like anything.
+priv fn without_quoted(selector: str) -> str {
+    if !selector.contains("\"") && !selector.contains("'") { return selector.clone() }
+    let bytes: [u8] = selector
+    let plain: Vec<u8> = []
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let width: u64 = if b == '\\' && i + 1 < bytes.len() { 2 } else { 1 }
+        if quote == 0 {
+            for j in i..i + width { plain.push(bytes[j]) }
+            if width == 1 && b is '"' | '\'' { quote = b }
+        } else if width == 1 && b == quote {
+            plain.push(b)
+            quote = 0
+        }
+        i += width
+    }
+    std.text.from_utf8_lossy(plain)
+}
+
+/// Whether finding what a selector means takes a script. Text in quotes has to be left out of it first.
+priv fn is_procedural(selector: str) -> bool {
+    for part in PROCEDURAL { if selector.contains(part) { return true } }
+    has_in_has(selector)
+}
+
+/// Whether a `:has(...)` has another inside it, which browsers refuse.
+priv fn has_in_has(selector: str) -> bool {
+    let depth: u64 = 0
+    // How deep the brackets were where the `:has(` that is still open began.
+    let outer: Option<u64> = .None
+    for i in 0..selector.len() {
+        let b = selector.byte(i)
+        if b == ':' && std.text.matches_at(selector, i, ":has(") {
+            if outer.is_some() { return true }
+            outer = .Some(depth)
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' && depth > 0 {
+            depth -= 1
+            if outer == .Some(depth) { outer = .None }
+        }
+    }
+    false
+}
+
+/// Whether a style can neither load anything nor end its rule early.
+priv fn is_harmless(style: str) -> bool {
+    let lower = std.text.ascii_lower_str(style)
+    for bad in ["url", "image(", "image-set(", "src(", "\\", "//", "expression"] { if lower.contains(bad) { return false } }
+    is_closed(style.replace(";", " "))
+}
+
+/// Whether text can stand in a style sheet without touching what comes after it: every quote and bracket
+/// is closed, and nothing outside quotes ends a rule or starts a comment. It may also end up in a page's
+/// `<style>`, which ends at the first `</style` whatever stands around it, so `</` can't be anywhere.
+priv fn is_closed(text: str) -> bool {
+    if text.is_empty() || text.contains("</") { return false }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    let bytes: [u8] = text
+    let open: Vec<u8> = []
+    let quote: u8 = 0
+    // Where the name that is being read started, and whether a `\` is part of it.
+    let name: Option<u64> = .None
+    let is_escaped = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\\' {
+            if i + 1 == bytes.len() { return false }
+            if quote == 0 {
+                name = .Some(name ?? i)
+                is_escaped = true
+            }
+            i = escape_end(bytes, i)
+            continue
+        }
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '(' {
+            // What follows `url(` is read by other rules, where quotes and brackets mean nothing.
+            if name is .Some(from) && (is_escaped || std.text.ascii_lower_str(text[from..i].clone()).ends_with("url")) { return false }
+            open.push(')')
+        } else if b == '[' {
+            open.push(']')
+        } else if b == ')' || b == ']' {
+            let wanted = open.pop() ?? return false
+            if wanted != b { return false }
+        } else if b == '{' || b == '}' || b == ';' || b == '@' || b == '/' && i + 1 < bytes.len() && bytes[i + 1] == '*' {
+            return false
+        }
+        if quote == 0 && is_name_part(b) {
+            name = .Some(name ?? i)
+        } else {
+            name = .None
+            is_escaped = false
+        }
+        i += 1
+    }
+    open.is_empty() && quote == 0
+}
+
+/// Where the escape that starts with the `\` at `at` ends. It's one character, or up to six hexadecimal digits
+/// and a space.
+priv fn escape_end(bytes: [u8], at: u64) -> u64 {
+    let to = at + 1
+    while to < bytes.len() && to < at + 7 && std.text.is_ascii_hexdigit(bytes[to]) { to += 1 }
+    if to == at + 1 { return at + 2 }
+    if to < bytes.len() && bytes[to] == ' ' { to + 1 } else { to }
+}
+
+/// Reads what stands between the brackets of `+js(...)`.
+fn Script.parse(text: str, exception: bool) -> Script fails { Unsupported } {
+    let parts = script_parts(text)
+    let name = if parts.is_empty() { "" } else { parts[0].clone() }
+    if name.is_empty() && !exception { fail Unsupported { why: "it names no script" } }
+    // Lists that anyone can write to must not get at these, and here it can't be told which those are.
+    if name.starts_with("trusted-") && !exception { fail Unsupported { why: "scripts for trusted lists aren't supported" } }
+    let args: Vec<str> = []
+    for i in 1..parts.len() { args.push(parts[i].clone()) }
+    Script { name, args }
+}
+
+/// Splits at commas, but not at `\,` and not inside a part in quotes.
+priv fn script_parts(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at <= text.len() {
+        while at < text.len() && text.byte(at) == ' ' { at += 1 }
+        if quoted_end(text, at) is .Some(end) {
+            parts.push(text[at + 1..end].clone())
+            at = std.text.find_from(text, ",", end) ?? text.len()
+        } else {
+            let from = at
+            while at < text.len() && (text.byte(at) != ',' || at > from && text.byte(at - 1) == '\\') { at += 1 }
+            parts.push(std.text.trim(text[from..at].clone()).replace("\\,", ","))
+        }
+        at += 1
+    }
+    parts
+}
+
+/// Where the quote that opens at `at` closes, if that is the end of a part.
+priv fn quoted_end(text: str, at: u64) -> Option<u64> {
+    if at >= text.len() || !(text.byte(at) is '"' | '\'' | '`') { return .None }
+    for i in at + 1..text.len() {
+        if text.byte(i) != text.byte(at) || text.byte(i - 1) == '\\' { continue }
+        let next = i + 1
+        while next < text.len() && text.byte(next) == ' ' { next += 1 }
+        return if next == text.len() || text.byte(next) == ',' { .Some(i) } else { .None }
+    }
+    .None
+}
+
+fn Effect.form(e: Effect) -> str {
+    match e {
+        .Css { selector, style } => if style == HIDDEN { selector.clone() } else { "$selector {$style}" },
+        .Procedural { selector } => selector.clone(),
+        .Run { script } => if script.args.is_empty() { "+js(${script.name})" } else { "+js(${script.name}\u{1}${std.text.join(script.args, "\u{1}")})" },
+    }
+}

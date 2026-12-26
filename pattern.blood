@@ -5,7 +5,7 @@ enum Pattern {
     /// `||example.com^`: a host and everything under it.
     Host { name: str }
     Glob { glob: Glob }
-    Regex { matcher: Box<regex.PcreMatcher> }
+    Regex { finder: Finder }
 }
 
 /// Where a match may begin.
@@ -16,11 +16,8 @@ priv enum Begin { Anywhere, Start, Label }
 struct Glob { body: str, begin: Begin, to_end: bool, cased: bool }
 
 /// Reads what stands before a rule's options.
-fn Pattern.parse(text: str, cased: bool) -> Pattern fails { regex.Refused } {
-    if is_regex(text) {
-        let options = regex.PcreOptions { case_insensitive: !cased, need_captures: false }
-        return .Regex { matcher: Box.new(regex.compile_pcre_with(text[1..text.len() - 1].clone(), options)?) }
-    }
+fn Pattern.parse(text: str, cased: bool) -> Pattern fails { Unsupported } {
+    if is_regex(text) { return .Regex { finder: Finder.compile(text[1..text.len() - 1].clone(), cased)? } }
     let glob = Glob.parse(text, cased)
     if host_rule(glob) is .Some(name) { return .Host { name } }
     .Glob { glob }
@@ -70,34 +67,44 @@ priv fn host_rule(g: Glob) -> Option<str> {
     .Some(g.body[..to].clone())
 }
 
-/// Whether the pattern could never tell two addresses apart.
+/// Addresses with nothing in common but what every address has.
+const ANY_ADDRESSES: [str; 3] = ["https://q7.example/", "https://www.k-v.co.uk/w/1.html?z=2", "https://xn--j1ail.net:8443/~J"]
+
+/// Whether the pattern fits every address there is, or as good as every one.
 fn Pattern.is_everything(p: Pattern) -> bool {
-    match p {
-        .Glob { glob } => glob.body.is_empty() && !glob.to_end,
-        _ => false,
+    // Hardly any rule is this short, and trying them all would make lists slow to read.
+    if p is .Host { name: _ } || p is .Glob { glob } && glob.body.len() > 12 { return false }
+    for text in ANY_ADDRESSES {
+        let .Some(address) = Address.parse(text) else { continue }
+        let left = MOST_WORK
+        if !p.matches(address, mut left, false) { return false }
     }
+    true
 }
 
-/// Whether the pattern fits. `unsure` is the answer when a regular expression takes too much work to
-/// tell, as a page can arrange with a long address.
-fn Pattern.matches(p: Pattern, address: Address, unsure: bool) -> bool {
+/// How much of `LARGEST_REGEXES` it takes.
+fn Pattern.size(p: Pattern) -> u64 { if p is .Regex { finder } { REGEX_BASE + finder.size } else { 0 } }
+
+/// Whether the pattern fits. This takes from the work that's `left`, and `unsure` is the answer when that isn't
+/// enough to tell, as a page can arrange with a long address.
+fn Pattern.matches(p: Pattern, address: Address, mut left: u64, unsure: bool) -> bool {
     match p {
         .Host { name } => is_under(address.text[address.host_from..address.host_to], name),
-        .Glob { glob } => glob.matches(address),
-        .Regex { matcher } => try { matcher.view().try_is_match(address.raw)? } catch { regex.MatchLimitExceeded {} => unsure },
+        .Glob { glob } => glob.matches(address, mut left, unsure),
+        .Regex { finder } => finder.finds(address.raw, mut left, unsure),
     }
 }
 
-fn Glob.matches(g: Glob, address: Address) -> bool {
+fn Glob.matches(g: Glob, address: Address, mut left: u64, unsure: bool) -> bool {
     let text: [u8] = if g.cased { address.raw } else { address.text }
     let body: [u8] = g.body
     match g.begin {
-        .Anywhere => glob_matches(body, text, 0, true, g.to_end),
-        .Start => glob_matches(body, text, 0, false, g.to_end),
+        .Anywhere => glob_matches(body, text, 0, true, g.to_end, mut left) ?? unsure,
+        .Start => glob_matches(body, text, 0, false, g.to_end, mut left) ?? unsure,
         .Label => {
             for at in address.host_from..address.host_to {
                 if at != address.host_from && text[at - 1] != '.' { continue }
-                if glob_matches(body, text, at, false, g.to_end) { return true }
+                if glob_matches(body, text, at, false, g.to_end, mut left) ?? unsure { return true }
             }
             false
         }
@@ -105,15 +112,17 @@ fn Glob.matches(g: Glob, address: Address) -> bool {
 }
 
 /// Matches `body` against `text` from `from`, or from there on if it is `loose`. After a mismatch it
-/// only needs to retry from the last star: an earlier one can't do better.
-priv fn glob_matches(body: [u8], text: [u8], from: u64, loose: bool, to_end: bool) -> bool {
+/// only needs to retry from the last star: an earlier one can't do better. `None` if there's not enough work
+/// `left` to tell.
+priv fn glob_matches(body: [u8], text: [u8], from: u64, loose: bool, to_end: bool, mut left: u64) -> Option<bool> {
     let b: u64 = 0
     let t = from
     let star: Option<u64> = if loose { .Some(0) } else { .None }
     let retry = from
-    loop {
+    let most = left
+    for steps in 0..most {
         if b == body.len() {
-            if !to_end || t == text.len() { return true }
+            if !to_end || t == text.len() { left = most - steps; return .Some(true) }
         } else if body[b] == '*' {
             b += 1
             star = .Some(b)
@@ -129,12 +138,14 @@ priv fn glob_matches(body: [u8], text: [u8], from: u64, loose: bool, to_end: boo
             b += 1
             continue
         }
-        let .Some(again) = star else { return false }
-        if retry >= text.len() { return false }
+        let .Some(again) = star else { left = most - steps; return .Some(false) }
+        if retry >= text.len() { left = most - steps; return .Some(false) }
         retry += 1
         t = retry
         b = again
     }
+    left = 0
+    .None
 }
 
 /// What `^` stands for: anything but a letter, a digit, or one of `_-.%`.

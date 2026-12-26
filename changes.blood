@@ -1,0 +1,185 @@
+/// Rules that change a request, or the answer to one, instead of blocking it.
+namespace adblock
+
+/// What a rule changes. In an exception an empty value stands for every such rule.
+enum Change {
+    Nothing
+    /// Adds a content security policy to a page.
+    Policy { text: str }
+    /// Takes parameters off an address.
+    Clean { params: Params }
+    /// Names the file to serve in place of a request that some rule blocks.
+    StandIn { name: str }
+}
+
+/// Which parameters of an address a rule takes off.
+struct Params { text: str, not: bool, finder: Option<Finder> }
+
+/// What a rule with `removeparam` covers when it names no kinds: pages, frames and what scripts fetch.
+const CLEANED_KINDS: u32 = 0x0103
+
+/// What a rule with `csp` covers: pages and frames.
+const PAGE_KINDS: u32 = 0x0003
+
+fn Params.parse(text: str) -> Params fails { Unsupported } {
+    let not = text.starts_with("~")
+    let body = if not { text[1..].clone() } else { text.clone() }
+    let cased = !body.ends_with("/i")
+    let pattern = if cased { body.clone() } else { body[..body.len() - 1].clone() }
+    if !is_regex(pattern) { return Params { text: body, not, finder: .None } }
+    let finder = Finder.compile(pattern[1..pattern.len() - 1].clone(), cased)?
+    Params { text: body, not, finder: .Some(finder) }
+}
+
+/// Whether the rule takes off the parameter `whole`, such as `utm_source=x`, which is called `name`.
+/// One that there's not enough work `left` to tell stays.
+fn Params.takes(p: Params, name: str, whole: str, mut left: u64) -> bool {
+    if p.text.is_empty() { return true }
+    let hit = if p.finder is .Some(finder) { finder.finds(whole, mut left, p.not) } else { name == p.text }
+    hit != p.not
+}
+
+/// Whether the rule takes off every parameter, or as good as every one.
+fn Params.is_everything(p: Params) -> bool {
+    for (name, whole) in [("q", "q=x7"), ("page_2", "page_2=2"), ("Zv", "Zv=")] {
+        let left = MOST_WORK
+        if !p.takes(name, whole, mut left) { return false }
+    }
+    true
+}
+
+/// How much of `LARGEST_REGEXES` it takes.
+fn Change.size(c: Change) -> u64 {
+    if c is .Clean { params } && params.finder is .Some(finder) { REGEX_BASE + finder.size } else { 0 }
+}
+
+fn Change.is_nothing(c: Change) -> bool { c is .Nothing }
+
+/// What has to be the same for an exception to take a rule away, or an empty text for an exception to them all.
+fn Change.value(c: Change) -> str {
+    match c {
+        .Nothing => "",
+        .Policy { text } => text.clone(),
+        .Clean { params } => if params.not { "~${params.text}" } else { params.text.clone() },
+        .StandIn { name } => name.clone(),
+    }
+}
+
+/// Whether two changes are of one sort.
+fn Change.is_like(c: Change, other: Change) -> bool {
+    match c {
+        .Nothing => other is .Nothing,
+        .Policy { text: _ } => other is .Policy { text: _ },
+        .Clean { params: _ } => other is .Clean { params: _ },
+        .StandIn { name: _ } => other is .StandIn { name: _ },
+    }
+}
+
+fn Change.form(c: Change) -> str {
+    let sort: u32 = match c { .Nothing => 0, .Policy { text: _ } => 1, .Clean { params: _ } => 2, .StandIn { name: _ } => 3 }
+    "$sort ${c.value()}"
+}
+
+/// The rules that make a change like `sample` to the request `q`, without those that an exception takes away.
+fn Engine.changes_like(e: Engine, q: Query, sample: Change) -> Vec<u32> {
+    let rules = e.all(e.changes, q).filter { id => e.rules[id].options.change.is_like(sample) }
+    if rules.is_empty() { return rules }
+    let exceptions = e.all(e.change_exceptions, q).filter { id => e.rules[id].options.change.is_like(sample) }
+    let excepted = Set.new<str>()
+    for id in exceptions { let _ = excepted.insert(e.rules[id].options.change.value()) }
+    rules.filter { id =>
+        let value = e.rules[id].options.change.value()
+        // An exception to a stand-in needn't say how that ranks.
+        let is_excepted = excepted.contains("") || excepted.contains(value) || sample is .StandIn { name: _ } && excepted.contains(ranked(value).0)
+        e.rules[id].options.important || !is_excepted
+    }
+}
+
+/// Every rule of `index` that is about `q`, in the order they were added.
+fn Engine.all(e: Engine, index: Index, q: Query) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let left = MOST_WORK
+    let _ = index.find(q) { id =>
+        if e.rules[id].matches(q, mut left, false) && !e.dead.contains(id) { found.push(id) }
+        false
+    }
+    in_order(found)
+}
+
+/// Whether an exception covers the whole page that a request belongs to.
+fn Engine.is_trusted(e: Engine, url: str, page: str, kind: Kind) -> bool {
+    e.page_exception(if kind == .Document { url } else { page }).is_some()
+}
+
+/// The address to use in place of `url`, without parameters that follow people around, such as `utm_source`.
+/// `None` if there's nothing to take off. This is for requests that only get something, not for sent forms.
+pub fn Engine.clean(e: Engine, url: str, page: str, kind: Kind) -> Option<str> {
+    let end = std.text.find(url, "#") ?? url.len()
+    let start = std.text.find(url, "?") ?? return .None
+    if start >= end || e.is_trusted(url, page, kind) { return .None }
+    let .Some(q) = e.query(url, page, kind) else { return .None }
+    let rules = e.changes_like(q, .Clean { params: Params { text: "", not: false, finder: .None } })
+    if rules.is_empty() { return .None }
+    let query = url[start + 1..end].clone()
+    // Most rules name one parameter. Those are looked up, so that many rules and parameters stay quick.
+    let names = Set.new<str>()
+    let others: Vec<u32> = []
+    for id in rules {
+        let .Clean { params } = e.rules[id].options.change else { continue }
+        if params.text.is_empty() || params.not || params.finder.is_some() { others.push(id) } else { let _ = names.insert(params.text.clone()) }
+    }
+    let kept: Vec<str> = []
+    let left = MOST_WORK
+    let all: u64 = 0
+    for part in query.split("&") {
+        all += 1
+        let name = decoded(part[..std.text.find(part, "=") ?? part.len()].clone())
+        let gone = names.contains(name)
+        if !gone && !others.is_empty() {
+            let whole = decoded(part)
+            gone = others.any { id => e.rules[id].options.change is .Clean { params } && params.takes(name, whole, mut left) }
+        }
+        if !gone { kept.push(part.clone()) }
+    }
+    if kept.len() == all { return .None }
+    let rest = std.text.join(kept, "&")
+    .Some("${url[..start]}${if rest.is_empty() { "" } else { "?" }}$rest${url[end..]}")
+}
+
+/// A parameter as people read it, or as it is if it's spelled wrong.
+priv fn decoded(part: str) -> str {
+    if !part.contains("%") { return part.clone() }
+    let text = ""
+    try { std.url.decode_component(part, mut text)?; text } catch { std.Malformed { .. } => part.clone() }
+}
+
+/// Content security policies for the page or frame at `url`. Each goes in a `Content-Security-Policy` header of
+/// its own, next to those the page already has.
+pub fn Engine.policies(e: Engine, url: str, page: str, kind: Kind) -> Vec<str> {
+    if e.is_trusted(url, page, kind) { return [] }
+    let .Some(q) = e.query(url, page, kind) else { return [] }
+    e.changes_like(q, .Policy { text: "" }).map { id => e.rules[id].options.change.value() }
+}
+
+/// The name of the harmless file to serve in place of a request that `Engine.check` blocks, such as `noopjs`.
+/// `None` if a list names none. The files come from whoever makes the browser. Look the name up among those, and
+/// if it isn't there, just block. A name has only letters, digits and `._-/`, and never `..`.
+pub fn Engine.stand_in(e: Engine, url: str, page: str, kind: Kind) -> Option<str> {
+    if !e.check(url, page, kind).is_blocked() { return .None }
+    let q = e.query(url, page, kind) ?? return .None
+    let best: Option<(str, bool, i64)> = .None
+    for id in e.changes_like(q, .StandIn { name: "" }) {
+        let (name, rank) = ranked(e.rules[id].options.change.value())
+        let important = e.rules[id].options.important
+        if best is .Some((_, best_important, highest)) && (best_important && !important || best_important == important && rank <= highest) { continue }
+        best = .Some((name, important, rank))
+    }
+    if best is .Some((name, _, _)) { .Some(name.clone()) } else { .None }
+}
+
+/// Splits a name such as `noopjs:100` into the name and how it ranks among others.
+priv fn ranked(name: str) -> (str, i64) {
+    let at = std.text.rfind(name, ":") ?? return (name.clone(), 0)
+    let rank = std.text.parse_i64(name[at + 1..].clone()) ?? return (name.clone(), 0)
+    (name[..at].clone(), rank)
+}

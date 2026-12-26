@@ -45,13 +45,13 @@ test "a mark at the start of a file is not part of the first line" {
     assert adblock.Suffixes.parse("\u{feff}github.io\n").site("a.b.github.io") == "b.github.io"
 }
 
-test "rules that hang on a condition are left out and reported" {
+test "marks for conditions without a partner do no harm, and other lists are named" {
     let engine = adblock.Engine.new()
-    let report = engine.add("||a.example^\n!#if env_mobile\n||b.example^\n!#if x\n||c.example^\n!#endif\nd.example##.ad\n!#else\n||e.example^\n!#endif\n||f.example^\n!#endif\n||g.example^\n!#include more.txt\n")
-    assert report.rules == 3
-    let lines = report.skipped.map { s => s.line }
-    assert lines == [3, 5, 7, 9, 14]
-    assert report.skipped[0].why.contains("!#if")
+    let report = engine.add("!#endif\n!#else\n||a.example^\n!#include more.txt\n!#if false\n||b.example^\n")
+    assert report.rules == 1
+    assert report.skipped.map { s => s.line } == [4]
+    // A condition ends with its list.
+    assert engine.add("||c.example^").rules == 1
 }
 
 test "lines that could never match are reported" {
@@ -89,9 +89,9 @@ test "badfilter goes by what a rule says, not how it is spelled" {
 test "lines that look alike are told apart" {
     let engine = adblock.Engine.new()
     let report = engine.add("/a#b.js\nx.example#%#code\nx.example#$$#code\n@@||x.example^$$csp\n@@||x.example^$$csp=script-src\n@@$$script,domain=x.example\n/ads$$,\n")
-    assert report.hiding == 3
-    assert report.rules == 3
-    assert report.skipped.map { s => s.line } == [5]
+    assert report.hiding == 0
+    assert report.rules == 5
+    assert report.skipped.map { s => s.line } == [2, 3]
 }
 
 test "a list of sites with a mistake in it is reported" {
@@ -116,4 +116,41 @@ test "an address in numbers has no site of its own" {
     assert s.site("[::ffff:1.2.3.4]") == "[::ffff:1.2.3.4]"
     assert s.site("1.2.3.4") == "1.2.3.4"
     assert s.site("1.2.3.a4") == "3.a4"
+}
+
+test "a rule for the whole web is left out however it's written" {
+    for body in ["*", "", "^", "|https://", "https", "/^/", "/.*/", "/./", ".", "/"] {
+        for options in ["", "$$all", "$$document", "$$script,document", "$$domain=~a.example", "$$denyallow=a.example"] {
+            for mark in ["", "@@"] {
+                if mark == "" && body == "" && options == "" { continue }
+                let engine = adblock.Engine.new()
+                let _ = engine.add("$mark$body$options")
+                assert engine.len() == 0
+            }
+        }
+    }
+    for fine in ["*$$script,third-party", "*$$third-party", "*$$~third-party", "^$$popup", "|http://$$third-party", "*$$all,domain=a.example", "@@*$$generichide", "@@*$$document,domain=a.example", "|http://", "/a/", "*$$image"] {
+        let engine = adblock.Engine.new()
+        let _ = engine.add(fine)
+        assert engine.len() == 1
+    }
+}
+
+test "badfilter reads capitals in a regular expression" {
+    for (rule, other) in [("/ads\\D/", "/ads\\d/"), ("/x\\w+Z/", "/x\\W+Z/")] {
+        assert with("$rule\n$other$$badfilter").len() == 1
+        assert with("$rule\n$rule$$badfilter").len() == 0
+    }
+    assert with("/ADS/x\n/ads/x$$badfilter").len() == 0
+}
+
+test "options that can't be read are reported, not taken for a part of the address" {
+    for bad in ["||a.example^$$replace=/x{1,2}y/z/g", "||a.example^$$removeparam=/[/,]x/", "||a.example^$$script,", "||a.example^$$~image,,script", "/x/$$header=a:/b{1,2}c/d"] {
+        let engine = adblock.Engine.new()
+        assert engine.add(bad).skipped.len() == 1
+    }
+    for fine in ["/ads$$,", "/a$$b.js", "/a$$/b/c", "/(a|b$$)/"] {
+        let engine = adblock.Engine.new()
+        assert engine.add(fine).skipped.is_empty()
+    }
 }

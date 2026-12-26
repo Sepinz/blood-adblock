@@ -11,7 +11,7 @@ test "says what is blocked, by which rule" {
         assert out.contains("BLOCKED  https://ads.example/a.js\n         by ||ads.example^\n")
         assert out.contains("allowed  https://ads.example/ok.js\n         ||ads.example^ would block it, but @@||ads.example/ok.js makes")
         assert out.contains("allowed  https://fine.example/\n")
-        assert std.sys.Stdio.Capture.stderr_text()? == "list.txt: 3 rules, 1 about hiding parts of pages (not used), 1 left out\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "list.txt: 3 rules, 1 about hiding, 1 left out\n"
     }
 }
 
@@ -23,6 +23,14 @@ test "takes the page and the kind" {
         std.sys.Stdio.Capture.clear_stdout()
         assert run(["--list=list.txt", "--page", "https://a.example/", "--kind", "image", "https://a.example/first.js", "https://a.example/pic"]) == 0
         assert std.text.count(std.sys.Stdio.Capture.stdout_text()?, "BLOCKED") == 2
+    }
+}
+
+test "shows what to hide on a page" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("list.txt", "news.example##.ad\nnews.example##.x:has-text(*/)\nnews.example##+js(set, a, 1)\n")?
+        assert run(["-l", "list.txt", "--hide", "https://news.example/", "https://fine.example/"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "page     https://news.example/\n.ad{display:none!important}\n/* takes a script to hide: .x:has-text(* /) */\n/* run: set(a, 1) */\npage     https://fine.example/\n"
     }
 }
 

@@ -249,16 +249,16 @@ test "a report says what was read and what was left out" {
     let engine = adblock.Engine.new()
     let text = "[Adblock Plus 2.0]\n! Title: Test\n\n||a.example^\nnews.example##.ad\n#@#.ad\n##.x\nx.example#?#p\n||b.example^$$csp=script-src 'none'\n||c.example^$$shiny\n/(/\n*\n@@||d.example^$$generichide\n"
     let report = engine.add(text)
-    assert report.rules == 1
-    assert report.hiding == 5
-    assert engine.len() == 1
+    assert report.rules == 3
+    assert report.hiding == 4
+    assert engine.len() == 3
     let lines = report.skipped.map { s => s.line }
-    assert lines == [9, 10, 11, 12]
-    assert report.skipped[1].text == "||c.example^$$shiny"
-    assert report.skipped[1].why.contains("shiny")
+    assert lines == [10, 11, 12]
+    assert report.skipped[0].text == "||c.example^$$shiny"
+    assert report.skipped[0].why.contains("shiny")
 }
 
-test "rules this can't follow are left out, never followed halfway" {
+test "rules that do something else never block by accident" {
     for option in ["csp=x", "removeparam=utm", "redirect-rule=noopjs", "permissions=x", "header=x", "replace=/a/b/", "inline-script", "method=post", "domain=/ads/", "domain=", "constructor"] {
         assert !blocks("||ads.example^$$$option", "https://ads.example/a.js")
     }
