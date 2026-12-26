@@ -45,6 +45,7 @@ jobs:
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
 
       - run: blood --version
+      - run: blood pkg fetch
       - run: blood check --all-errors
       - run: blood lint
       - run: blood test

@@ -47,6 +47,7 @@ match engine.check("https://ads.example/banner.js", "https://news.example/", .Sc
 `blockcheck` answers from the command line. Clone this repository, download the lists, and ask:
 
 ```sh
+blood pkg fetch
 blood build blockcheck.main -o blockcheck
 ./blockcheck --list easylist.txt --list easyprivacy.txt --page https://news.example \
   https://static.criteo.net/js/ld/ld.js https://news.example/photo.jpg
