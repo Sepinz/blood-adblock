@@ -12,7 +12,7 @@ Give it a web address, and it tells you whether to block it and which rule says 
 
 [![Tests](https://github.com/Sepinz/blood-adblock/actions/workflows/tests.yml/badge.svg)](https://github.com/Sepinz/blood-adblock/actions/workflows/tests.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-59636e)](LICENSE)
-[![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-b3122a)](https://github.com/anomalyco/blood)
+[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-b3122a)](https://github.com/anomalyco/blood)
 
 - **Uses the lists you know.** It reads [EasyList and EasyPrivacy](https://easylist.to), other lists in the same format, and hosts files.
 - **Fast.** It loads 142,000 rules and answers 20,000 requests in under half a second.
